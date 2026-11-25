@@ -1,0 +1,28 @@
+[package]
+name = "egraph-tw-extraction"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Glenn Sun"]
+license = "MIT OR Apache-2.0"
+description = "Optimal acyclic e-graph extraction via treewidth-based dynamic programming"
+repository = "https://github.com/glenn-sun/egraph-tw-extraction"
+keywords = ["e-graph", "extraction", "treewidth", "equality-saturation"]
+categories = ["algorithms", "compilers"]
+
+[lib]
+name = "egraph_tw_extraction"
+path = "src/lib.rs"
+
+[[bin]]
+name = "egraph-tw-extraction"
+path = "src/bin/main.rs"
+
+[dependencies]
+anyhow = "1"
+indexmap = { version = "2", features = ["serde"] }
+rand = { version = "0.9", default-features = false, features = ["std"] }
+rand_chacha = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"

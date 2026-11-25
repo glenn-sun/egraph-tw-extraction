@@ -1,0 +1,12 @@
+/target/
+/.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Scratch outputs from local experiments and benchmark runs
+/scratch/
+/results/
+/out/
+*.out.json
+cosmo*.csv

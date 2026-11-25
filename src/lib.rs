@@ -1,0 +1,36 @@
+//! Optimal acyclic e-graph extraction via treewidth.
+//!
+//! This crate implements the approach of *E-Graphs as Circuits, and Optimal Extraction via
+//! Treewidth* (Sun, Zhang, Ni, 2024): an e-graph is converted into a cyclic monotone circuit
+//! of AND/OR gates whose minimum-cost satisfying acyclic evaluations correspond to optimal
+//! acyclic extractions.
+//!
+//! Modules:
+//!
+//! - [`egraph`]: loading e-graphs ([`EGraph`]), extractions ([`Extraction`]) with validity check,
+//!   DAG cost and tree cost.
+//! - [`circuit`]: the circuit representation ([`Circuit`]) with provenance back to the e-graph.
+//! - [`convert`]: e-graph to circuit ([`Conversion`]).
+//! - [`scc`]: strongly connected components of a circuit ([`Sccs`]).
+//! - [`extract`]: turning a set of selected e-nodes into an acyclic extraction.
+//! - [`greedy`]: a greedy DAG extraction, used as a baseline and upper bound.
+//! - [`brute_force`]: exhaustive reference solvers for tiny instances.
+//! - [`generate`]: seeded random e-graphs for testing.
+
+#![warn(missing_docs)]
+
+pub mod brute_force;
+pub mod circuit;
+pub mod convert;
+pub mod egraph;
+pub mod error;
+pub mod extract;
+pub mod generate;
+pub mod greedy;
+pub mod scc;
+
+pub use circuit::{Circuit, CircuitStats, Gate, Provenance, VertexId};
+pub use convert::Conversion;
+pub use egraph::{Class, ClassIdx, EGraph, EGraphBuilder, Extraction, Node, NodeIdx};
+pub use error::{CheckError, Error, Result};
+pub use scc::{SccId, SccStats, Sccs};
