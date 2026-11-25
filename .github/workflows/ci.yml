@@ -25,3 +25,21 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo test
         run: cargo test
+
+  ilp:
+    # The `ilp` feature builds HiGHS from source (cmake and a C++ compiler, both preinstalled
+    # on GitHub's Ubuntu runners); it takes about a minute and is cached by rust-cache.
+    name: clippy, test (--features ilp)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ilp
+      - name: cargo clippy
+        run: cargo clippy --all-targets --features ilp -- -D warnings
+      - name: cargo test
+        run: cargo test --features ilp

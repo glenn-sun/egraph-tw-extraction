@@ -13,6 +13,8 @@
 //! - [`convert`]: e-graph to circuit ([`Conversion`]).
 //! - [`scc`]: strongly connected components of a circuit ([`Sccs`]).
 //! - [`simplify`]: the circuit simplification rules ([`simplify::simplify`]).
+//! - [`export`]: the minimum-cost evaluation problem as an LP file or a WCNF (MaxSAT) file.
+//! - `ilp` (with the `ilp` cargo feature): solving that problem exactly with HiGHS.
 //! - [`extract`]: turning a set of selected e-nodes into an acyclic extraction.
 //! - [`greedy`]: a greedy DAG extraction, used as a baseline and upper bound.
 //! - [`brute_force`]: exhaustive reference solvers for tiny instances.
@@ -25,9 +27,12 @@ pub mod circuit;
 pub mod convert;
 pub mod egraph;
 pub mod error;
+pub mod export;
 pub mod extract;
 pub mod generate;
 pub mod greedy;
+#[cfg(feature = "ilp")]
+pub mod ilp;
 pub mod scc;
 pub mod simplify;
 
