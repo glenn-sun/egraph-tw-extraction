@@ -67,6 +67,22 @@ pub enum Error {
     /// An instance is too large for an exhaustive solver.
     #[error("instance too large for exhaustive search: {0}")]
     TooLarge(String),
+
+    /// A tree decomposition could not be computed, read or checked.
+    #[error(transparent)]
+    Decompose(#[from] crate::decompose::DecomposeError),
+
+    /// A tree decomposition is too wide for the dynamic program, which stores subsets of a bag
+    /// as 64-bit masks (one bit per colour), so it accepts bags of at most 64 vertices.
+    #[error(
+        "tree decomposition of width {width} is too wide (the maximum supported width is {max_width})"
+    )]
+    WidthTooLarge {
+        /// The width of the decomposition.
+        width: usize,
+        /// The largest supported width (63).
+        max_width: usize,
+    },
 }
 
 /// Reasons why an extraction fails [`Extraction::check`](crate::Extraction::check).

@@ -162,10 +162,10 @@ fn circuit_mutations_and_sccs() {
                     // Contract an edge between two non-root gates, keeping its target (as when
                     // merging gates of the same type).
                     let gates = |x: VertexId| c.gate(x) != Gate::Variable && x != c.root();
-                    if let Some(&w) = c.inputs(v).iter().find(|&&w| w != v && gates(w)) {
-                        if gates(v) {
-                            c.contract_edge(w, v, v);
-                        }
+                    if let Some(&w) = c.inputs(v).iter().find(|&&w| w != v && gates(w))
+                        && gates(v)
+                    {
+                        c.contract_edge(w, v, v);
                     }
                 }
                 4 if u != c.root() => {

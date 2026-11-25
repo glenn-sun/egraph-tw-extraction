@@ -2,7 +2,7 @@
 name = "egraph-tw-extraction"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["Glenn Sun"]
 license = "MIT OR Apache-2.0"
 description = "Optimal acyclic e-graph extraction via treewidth-based dynamic programming"
@@ -20,6 +20,8 @@ path = "src/bin/main.rs"
 
 [dependencies]
 anyhow = "1"
+arboretum-td = "0.1.0"
+goatd = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 rand = { version = "0.9", default-features = false, features = ["std"] }
 rand_chacha = "0.9"
@@ -35,3 +37,12 @@ highs = { version = "2.4", optional = true }
 default = []
 ## Solve the circuit's ILP model with HiGHS through `good_lp` (see the `ilp` module).
 ilp = ["dep:good_lp", "dep:highs"]
+
+# The tree decomposition backends are slow without optimization; optimize them in test and
+# debug builds too.
+[profile.dev.package.goatd]
+opt-level = 3
+debug-assertions = false
+
+[profile.dev.package.arboretum-td]
+opt-level = 3

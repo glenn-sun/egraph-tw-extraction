@@ -15,6 +15,10 @@
 //! - [`simplify`]: the circuit simplification rules ([`simplify::simplify`]).
 //! - [`export`]: the minimum-cost evaluation problem as an LP file or a WCNF (MaxSAT) file.
 //! - `ilp` (with the `ilp` cargo feature): solving that problem exactly with HiGHS.
+//! - [`decompose`]: tree decompositions of a circuit's underlying undirected graph
+//!   ([`Decomposer`], with the goatd, arboretum and PACE `.td` backends).
+//! - [`nice`]: nice tree decompositions in post-order and the bit-position colouring
+//!   ([`NiceTreeDecomposition`]).
 //! - [`extract`]: turning a set of selected e-nodes into an acyclic extraction.
 //! - [`greedy`]: a greedy DAG extraction, used as a baseline and upper bound.
 //! - [`brute_force`]: exhaustive reference solvers for tiny instances.
@@ -25,6 +29,7 @@
 pub mod brute_force;
 pub mod circuit;
 pub mod convert;
+pub mod decompose;
 pub mod egraph;
 pub mod error;
 pub mod export;
@@ -33,12 +38,15 @@ pub mod generate;
 pub mod greedy;
 #[cfg(feature = "ilp")]
 pub mod ilp;
+pub mod nice;
 pub mod scc;
 pub mod simplify;
 
 pub use circuit::{Circuit, CircuitStats, Gate, Provenance, VertexId};
 pub use convert::Conversion;
+pub use decompose::{Decomposer, TreeDecomposition, UndirectedGraph};
 pub use egraph::{Class, ClassIdx, EGraph, EGraphBuilder, Extraction, Node, NodeIdx};
 pub use error::{CheckError, Error, Result};
+pub use nice::{BagKind, Colouring, NiceTreeDecomposition};
 pub use scc::{SccId, SccStats, Sccs};
 pub use simplify::{Rule, SimplifyOptions, SimplifyStats};
