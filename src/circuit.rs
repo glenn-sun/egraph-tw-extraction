@@ -172,7 +172,7 @@ struct VertexData {
 }
 
 /// Size statistics of a circuit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CircuitStats {
     /// Number of live vertices (including the root).
     pub vertices: usize,

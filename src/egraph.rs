@@ -636,6 +636,45 @@ impl Extraction {
         Ok(())
     }
 
+    /// Like [`check`](Self::check), but allows cycles: checks that every chosen e-node is in its
+    /// e-class, every root is extracted, and every e-class reachable from the roots has its
+    /// children extracted. This is the validity condition of cyclic-allowed extraction.
+    pub fn check_allow_cycles(&self, egraph: &EGraph) -> Result<(), CheckError> {
+        assert_eq!(
+            self.choices.len(),
+            egraph.num_classes(),
+            "extraction is for a different e-graph"
+        );
+        for (c, n) in self.iter() {
+            if egraph.node(n).class() != c {
+                return Err(CheckError::WrongClass {
+                    class: egraph.class_id(c).to_owned(),
+                    node: egraph.node_id(n).to_owned(),
+                });
+            }
+        }
+        for &r in egraph.roots() {
+            if self.get(r).is_none() {
+                return Err(CheckError::MissingRoot(egraph.class_id(r).to_owned()));
+            }
+        }
+        for c in self.reachable_classes(egraph) {
+            let n = self.get(c).expect("reachable classes are in the domain");
+            if let Some(&child) = egraph
+                .node(n)
+                .child_classes()
+                .iter()
+                .find(|d| self.get(**d).is_none())
+            {
+                return Err(CheckError::MissingChild {
+                    parent: egraph.class_id(c).to_owned(),
+                    child: egraph.class_id(child).to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// The extraction as a map from original e-class id to original e-node id, in e-class order.
     pub fn to_id_map(&self, egraph: &EGraph) -> IndexMap<String, String> {
         self.iter()

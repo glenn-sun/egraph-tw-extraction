@@ -12,6 +12,7 @@
 //! - [`circuit`]: the circuit representation ([`Circuit`]) with provenance back to the e-graph.
 //! - [`convert`]: e-graph to circuit ([`Conversion`]).
 //! - [`scc`]: strongly connected components of a circuit ([`Sccs`]).
+//! - [`simplify`]: the circuit simplification rules ([`simplify::simplify`]).
 //! - [`extract`]: turning a set of selected e-nodes into an acyclic extraction.
 //! - [`greedy`]: a greedy DAG extraction, used as a baseline and upper bound.
 //! - [`brute_force`]: exhaustive reference solvers for tiny instances.
@@ -28,9 +29,11 @@ pub mod extract;
 pub mod generate;
 pub mod greedy;
 pub mod scc;
+pub mod simplify;
 
 pub use circuit::{Circuit, CircuitStats, Gate, Provenance, VertexId};
 pub use convert::Conversion;
 pub use egraph::{Class, ClassIdx, EGraph, EGraphBuilder, Extraction, Node, NodeIdx};
 pub use error::{CheckError, Error, Result};
 pub use scc::{SccId, SccStats, Sccs};
+pub use simplify::{Rule, SimplifyOptions, SimplifyStats};
