@@ -14,12 +14,23 @@
 //! smallest id). If some `v_i` is an OR gate left without inputs (it had only `w`), it is the
 //! constant false, and it is fixed to false right away, which also removes `a`.
 //!
-//! Scheduling: one pass is a single sweep that factors each existing gate at most once (as in
-//! the original prototype); the fresh gates `a` and `b` are considered in the next round. On
-//! the benchmarks this gives smaller circuits than factoring to a fixpoint within the pass,
-//! because the contraction rules run in between. Repeated factoring on its own terminates:
-//! `Σ_u Σ_w max(0, c_u(w) - 1)`, where `c_u(w)` is the number of factorable inputs of `u` that
-//! have `w` as an input, drops by at least `k - 1 >= 1` per application.
+//! Scheduling: one pass is a single sweep over the gates that exist at its start; the fresh
+//! gates `a` and `b` are only considered in the next round, after the contraction rules have
+//! run. In the first [`SimplifyOptions::interleaved_factoring_rounds`] rounds (100 by default)
+//! each gate is factored at most once per pass, as in the original prototype: the other rules
+//! then run between two factorings at the same gate, which gives smaller circuits on the
+//! benchmarks. In later rounds each gate is factored until it has no group left. Otherwise a
+//! gate with `g` disjoint groups would need `g` rounds, and simplification of `egg/lambda_fib`
+//! with cycles allowed, which has gates with hundreds of groups, ran into the round limit.
+//!
+//! Repeating at the same gate cannot involve a fresh gate: the new `b` has inputs `w` and `a`,
+//! every factorable input of `u` with input `w` was in the group, and `a`'s only output is `b`.
+//! Each factoring at `u` lowers its in-degree by `k - 1 >= 1`, so the repetition ends. Repeated
+//! factoring on its own terminates: `Σ_u Σ_w max(0, c_u(w) - 1)`, where `c_u(w)` is the number
+//! of factorable inputs of `u` that have `w` as an input, drops by at least `k - 1 >= 1` per
+//! application.
+//!
+//! [`SimplifyOptions::interleaved_factoring_rounds`]: super::SimplifyOptions::interleaved_factoring_rounds
 
 use std::collections::BTreeMap;
 
@@ -56,41 +67,55 @@ fn factorable(circuit: &Circuit, u: VertexId) -> Option<(VertexId, Vec<VertexId>
     best
 }
 
-/// One sweep: every gate that exists at the start is factored at most once, in id order. The
-/// fresh gates are considered in the next round, after the contraction rules have run.
-/// Returns the number of factorings.
-pub(super) fn run(circuit: &mut Circuit, scratch: &mut Scratch) -> Result<u64> {
+/// One sweep over the gates that exist at its start, in id order: each is factored once, or,
+/// if `exhaustive`, until it has no group left. The fresh gates are considered in the next
+/// round, after the contraction rules have run. Returns the number of factorings.
+pub(super) fn run(circuit: &mut Circuit, scratch: &mut Scratch, exhaustive: bool) -> Result<u64> {
     let vertices: Vec<VertexId> = circuit.vertices().collect();
     let mut count = 0;
     for u in vertices {
-        if !circuit.is_alive(u) {
-            continue;
-        }
-        let Some((w, vs)) = factorable(circuit, u) else {
-            continue;
-        };
-        let g = circuit.gate(u);
-        let target = opposite(g).expect("u is a gate");
-        for &v in &vs {
-            circuit.remove_edge(v, u);
-            circuit.remove_edge(w, v);
-        }
-        let a = circuit.add_gate(g, Provenance::none());
-        let b = circuit.add_gate(target, Provenance::none());
-        for &v in &vs {
-            circuit.add_edge(v, a);
-        }
-        circuit.add_edge(a, b);
-        circuit.add_edge(w, b);
-        circuit.add_edge(b, u);
-        count += 1;
-        for &v in &vs {
-            if circuit.is_alive(v) && target == Gate::Or && circuit.inputs(v).is_empty() {
-                fix_false(circuit, v, scratch)?;
+        while circuit.is_alive(u) {
+            let Some((w, vs)) = factorable(circuit, u) else {
+                break;
+            };
+            factor(circuit, u, w, &vs, scratch)?;
+            count += 1;
+            if !exhaustive {
+                break;
             }
         }
     }
     Ok(count)
+}
+
+/// Factors `w` out of the inputs `vs` of `u` (see the module docs).
+fn factor(
+    circuit: &mut Circuit,
+    u: VertexId,
+    w: VertexId,
+    vs: &[VertexId],
+    scratch: &mut Scratch,
+) -> Result<()> {
+    let g = circuit.gate(u);
+    let target = opposite(g).expect("u is a gate");
+    for &v in vs {
+        circuit.remove_edge(v, u);
+        circuit.remove_edge(w, v);
+    }
+    let a = circuit.add_gate(g, Provenance::none());
+    let b = circuit.add_gate(target, Provenance::none());
+    for &v in vs {
+        circuit.add_edge(v, a);
+    }
+    circuit.add_edge(a, b);
+    circuit.add_edge(w, b);
+    circuit.add_edge(b, u);
+    for &v in vs {
+        if circuit.is_alive(v) && target == Gate::Or && circuit.inputs(v).is_empty() {
+            fix_false(circuit, v, scratch)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -114,7 +139,7 @@ mod tests {
         let mut c = b.c;
         let before = optima(&c);
         assert_eq!(before, (Some(2.0), Some(2.0)));
-        assert_eq!(run(&mut c, &mut Scratch::default()).unwrap(), 1);
+        assert_eq!(run(&mut c, &mut Scratch::default(), false).unwrap(), 1);
         c.validate().unwrap();
         assert_eq!(optima(&c), before);
         assert_eq!(c.inputs(v1), &[y1]);
@@ -142,9 +167,9 @@ mod tests {
         let mut c = b.c;
         let before = optima(&c);
         // The second factoring happens at a fresh gate, in the next pass.
-        assert_eq!(run(&mut c, &mut Scratch::default()).unwrap(), 1);
-        assert_eq!(run(&mut c, &mut Scratch::default()).unwrap(), 1);
-        assert_eq!(run(&mut c, &mut Scratch::default()).unwrap(), 0);
+        assert_eq!(run(&mut c, &mut Scratch::default(), false).unwrap(), 1);
+        assert_eq!(run(&mut c, &mut Scratch::default(), false).unwrap(), 1);
+        assert_eq!(run(&mut c, &mut Scratch::default(), false).unwrap(), 0);
         c.validate().unwrap();
         assert_eq!(optima(&c), before);
         assert_eq!(c.inputs(v1), &[y1]);
@@ -163,7 +188,7 @@ mod tests {
         b.edge(u, root);
         let mut c = b.c;
         let before = optima(&c);
-        assert_eq!(run(&mut c, &mut Scratch::default()).unwrap(), 1);
+        assert_eq!(run(&mut c, &mut Scratch::default(), false).unwrap(), 1);
         c.validate().unwrap();
         assert!(!c.is_alive(v1));
         assert_eq!(optima(&c), before);
@@ -186,7 +211,7 @@ mod tests {
         b.edge(v1, root);
         let mut c = b.c.clone();
         assert_eq!(optima(&c), (Some(1.0), Some(1.0)));
-        assert_eq!(run(&mut c, &mut Scratch::default()).unwrap(), 0);
+        assert_eq!(run(&mut c, &mut Scratch::default(), false).unwrap(), 0);
         // Factoring anyway: v1 becomes y1, so the root needs y1. OPT becomes 11.
         let mut bad = b.c;
         for v in [v1, v2] {
@@ -219,7 +244,7 @@ mod tests {
         b.edge(u, root);
         let mut c = b.c;
         let before = optima(&c);
-        assert_eq!(run(&mut c, &mut Scratch::default()).unwrap(), 1);
+        assert_eq!(run(&mut c, &mut Scratch::default(), false).unwrap(), 1);
         c.validate().unwrap();
         assert_eq!(optima(&c), before);
     }

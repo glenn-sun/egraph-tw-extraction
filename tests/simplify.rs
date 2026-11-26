@@ -299,3 +299,92 @@ fn circuits_obligations() {
 fn circuits_obligations_large_sweep() {
     circuit_obligations(1_000_000..1_100_000);
 }
+
+/// The pattern that kept cyclic-allowed simplification of `egg/lambda_fib` from converging:
+/// one OR gate `u` with many disjoint factorable groups `AND(x, w_i)`, `AND(y, w_i)`, where each
+/// `w_i` lies on a cycle. Factoring each gate at most once per round, every round factored one
+/// group of `u` (and contracted the leftovers), so the rounds grew with the number of groups
+/// and hit `max_rounds`. After `interleaved_factoring_rounds` rounds, factoring handles all
+/// groups of a gate in one pass.
+fn many_groups(groups: u32) -> Circuit {
+    let mut c = Circuit::new();
+    let mut next = 0;
+    let mut var = |c: &mut Circuit, cost: f64| {
+        next += 1;
+        c.add_variable(cost, Provenance::variable(NodeIdx(next - 1)))
+    };
+    let u = c.add_gate(Gate::Or, Provenance::none());
+    for i in 0..groups {
+        // w_i = AND(s_i, t_i) with t_i = OR(z_i, w_i): a two-cycle through w_i.
+        let s = var(&mut c, 1.0);
+        let z = var(&mut c, 2.0);
+        let w = c.add_gate(Gate::And, Provenance::none());
+        let t = c.add_gate(Gate::Or, Provenance::none());
+        c.add_edge(s, w);
+        c.add_edge(t, w);
+        c.add_edge(z, t);
+        c.add_edge(w, t);
+        for cost in [f64::from(i % 3), 3.0] {
+            let x = var(&mut c, cost);
+            let v = c.add_gate(Gate::And, Provenance::none());
+            c.add_edge(x, v);
+            c.add_edge(w, v);
+            c.add_edge(v, u);
+        }
+    }
+    c.add_edge(u, c.root());
+    c.validate().unwrap();
+    c
+}
+
+#[test]
+fn factoring_many_groups_converges() {
+    for allow_cycles in [false, true] {
+        let mut options =
+            SimplifyOptions::from_rule_list("contract-indegree-one,factoring").unwrap();
+        options.allow_cycles = allow_cycles;
+        let ctx = format!("allow_cycles {allow_cycles}");
+        // Small enough for the brute-force oracles: the optimum is unchanged, with either
+        // schedule.
+        for interleaved in [0, 100] {
+            options.interleaved_factoring_rounds = interleaved;
+            let c = many_groups(3);
+            let mut s = c.clone();
+            assert!(simplify(&mut s, &options).unwrap().converged, "{ctx}");
+            if allow_cycles {
+                assert_eq!(
+                    solve_circuit_allow_cycles(&s).unwrap().map(|x| x.cost),
+                    solve_circuit_allow_cycles(&c).unwrap().map(|x| x.cost),
+                    "{ctx}"
+                );
+            } else {
+                assert_eq!(
+                    solve_circuit(&s).unwrap().map(|x| x.cost),
+                    solve_circuit(&c).unwrap().map(|x| x.cost),
+                    "{ctx}"
+                );
+            }
+        }
+        // 1500 groups: with the default options, one group per round would not converge
+        // within the default 1000 rounds.
+        options.interleaved_factoring_rounds =
+            SimplifyOptions::default().interleaved_factoring_rounds;
+        let mut s = many_groups(1500);
+        let stats = simplify(&mut s, &options).unwrap();
+        assert!(stats.converged, "{ctx}: {stats:?}");
+        assert!(
+            stats.rounds <= options.interleaved_factoring_rounds + 3,
+            "{ctx}: {stats:?}"
+        );
+        assert_eq!(
+            stats.rule(Rule::Factoring).unwrap().applications,
+            1500,
+            "{ctx}"
+        );
+        // Exhaustive from the first round: a handful of rounds.
+        options.interleaved_factoring_rounds = 0;
+        let mut s = many_groups(1500);
+        let stats = simplify(&mut s, &options).unwrap();
+        assert!(stats.converged && stats.rounds <= 3, "{ctx}: {stats:?}");
+    }
+}

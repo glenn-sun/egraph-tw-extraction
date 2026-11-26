@@ -189,14 +189,21 @@ pub struct SimplifyOptions {
     /// [`SimplifyStats::converged`] false) if the limit is reached; the circuit is then still
     /// a correct simplification, just possibly not a fully simplified one.
     pub max_rounds: usize,
+    /// The number of rounds in which factoring (rule 5) factors each gate at most once per
+    /// pass, as the original prototype did; in later rounds it factors each gate until it has
+    /// no group left. Interleaving factorings at the same gate with the other rules gives
+    /// smaller circuits, but needs a round per group, which is too slow for gates with
+    /// hundreds of groups. Every benchmark instance converges within 86 rounds under the
+    /// interleaved schedule, except one, which needs about 1100.
+    pub interleaved_factoring_rounds: usize,
     /// An optional wall-clock budget, checked before every rule pass. When it runs out,
     /// [`simplify`] stops early as with [`max_rounds`](Self::max_rounds).
     pub time_limit: Option<Duration>,
 }
 
 impl Default for SimplifyOptions {
-    /// All rules enabled, acyclic extraction, `search_limit` 1000, `max_rounds` 1000, no time
-    /// limit.
+    /// All rules enabled, acyclic extraction, `search_limit` 1000, `max_rounds` 1000,
+    /// `interleaved_factoring_rounds` 100, no time limit.
     fn default() -> Self {
         Self {
             remove_unreachable: true,
@@ -209,6 +216,7 @@ impl Default for SimplifyOptions {
             allow_cycles: false,
             search_limit: 1000,
             max_rounds: 1000,
+            interleaved_factoring_rounds: 100,
             time_limit: None,
         }
     }
@@ -400,7 +408,8 @@ pub fn simplify(circuit: &mut Circuit, options: &SimplifyOptions) -> Result<Simp
             }
             let (v0, e0) = (circuit.num_vertices(), circuit.num_edges());
             let t = Instant::now();
-            let applications = apply_rule(*rule, circuit, options, &mut scratch)?;
+            let exhaustive = rounds > options.interleaved_factoring_rounds;
+            let applications = apply_rule(*rule, circuit, options, exhaustive, &mut scratch)?;
             stats.time += t.elapsed();
             stats.applications += applications;
             stats.vertices_removed += v0 as i64 - circuit.num_vertices() as i64;
@@ -429,11 +438,13 @@ pub fn simplify(circuit: &mut Circuit, options: &SimplifyOptions) -> Result<Simp
     })
 }
 
-/// Runs one pass of a rule and returns the number of rewrites.
+/// Runs one pass of a rule and returns the number of rewrites. `exhaustive_factoring` lets a
+/// factoring pass factor each gate more than once.
 fn apply_rule(
     rule: Rule,
     circuit: &mut Circuit,
     options: &SimplifyOptions,
+    exhaustive_factoring: bool,
     scratch: &mut Scratch,
 ) -> Result<u64> {
     let limit = options.search_limit;
@@ -442,7 +453,7 @@ fn apply_rule(
         Rule::ContractIndegreeOne => contract_indegree_one::run(circuit, scratch),
         Rule::ContractSameGate => contract_same_gate::run(circuit, scratch),
         Rule::SameGateNoShortcut => same_gate_no_shortcut::run(circuit, scratch, limit),
-        Rule::Factoring => factoring::run(circuit, scratch)?,
+        Rule::Factoring => factoring::run(circuit, scratch, exhaustive_factoring)?,
         Rule::RemoveLoneOrLoops => remove_lone_or_loops::run(circuit, scratch, limit)?,
         Rule::CollectVariables => collect_variables::run(circuit),
     })
