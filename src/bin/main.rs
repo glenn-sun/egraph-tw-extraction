@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use egraph_tw_extraction::decompose::pace;
-use egraph_tw_extraction::memory::CountingAllocator;
+use egraph_tw_extraction::memory::{self, CountingAllocator};
 use egraph_tw_extraction::simplify::simplify;
 use egraph_tw_extraction::{
-    Conversion, DecomposerChoice, EGraph, Extraction, GoatdPolicy, SimplifyOptions, Solution,
-    SolveOptions, SolveStats, Status, UndirectedGraph, solve,
+    Conversion, DecomposeReport, DecomposerChoice, EGraph, Extraction, GoatdPolicy, Reachability,
+    SimplifyOptions, Solution, SolveOptions, SolveStats, Status, UndirectedGraph, decompose_only,
+    solve,
 };
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -50,18 +51,25 @@ OPTIONS:
                             remove-lone-or-loops, collect-variables), `all` or `none`
     --allow-cycles          Allow cyclic extractions (no acyclicity requirement)
     --no-prune              Do not prune the DP with the greedy upper bound
+    --reach <R>             Reachability tracked by the DP: scc (default; only between
+                            vertices of the same nontrivial SCC) or all (between all true
+                            bag vertices, as in the 2024 preprint; same optimum, slower)
     --timeout <S>           Stop after S seconds (wall clock)
     --memory-limit <MB>     Stop before the process's heap would exceed MB mebibytes
                             (default 4096; 0 for no limit). Checked by the DP, which uses
                             nearly all of the memory
     --write-gr <FILE>       Write the simplified circuit's graph in PACE .gr format (for an
                             external tree decomposition solver), then solve as usual
+    --decompose-only        Stop after the tree decomposition: no DP and no --out file.
+                            --stats then gets the circuit sizes, SCCs and decomposition;
+                            with goatd's adaptive policy every budget (1 ms to 1 s) runs
+                            and the narrowest decomposition is reported
     -q, --quiet             Do not print the summary line
     -h, --help              Print this help
     -V, --version           Print the version
 
 EXIT STATUS:
-    0   optimal extraction found
+    0   optimal extraction found (with --decompose-only: decomposed)
     1   error (unreadable input, bad decomposition file, internal error)
     2   invalid command line
     10  infeasible: no acyclic extraction exists (with --allow-cycles: no extraction)
@@ -80,6 +88,7 @@ struct Args {
     out: Option<PathBuf>,
     stats: Option<PathBuf>,
     write_gr: Option<PathBuf>,
+    decompose_only: bool,
     quiet: bool,
     options: SolveOptions,
 }
@@ -114,6 +123,8 @@ fn parse_args() -> Result<Option<Args>> {
     let rules: Option<String> = args.opt_value_from_str("--rules")?;
     let allow_cycles = args.contains("--allow-cycles");
     let no_prune = args.contains("--no-prune");
+    let reach: Option<String> = args.opt_value_from_str("--reach")?;
+    let decompose_only = args.contains("--decompose-only");
     let timeout: Option<String> = args.opt_value_from_str("--timeout")?;
     let memory_limit: Option<f64> = args.opt_value_from_str("--memory-limit")?;
     let quiet = args.contains(["-q", "--quiet"]);
@@ -150,6 +161,14 @@ fn parse_args() -> Result<Option<Args>> {
             _ => bail!("unknown decomposer {d:?} (expected goatd, arboretum or pace:<file.td>)"),
         },
     };
+    let reachability = match reach.as_deref() {
+        None | Some("scc") => Reachability::Scc,
+        Some("all") => Reachability::All,
+        Some(r) => bail!("unknown --reach {r:?} (expected scc or all)"),
+    };
+    if decompose_only && out.is_some() {
+        bail!("--decompose-only writes no extraction; use --stats instead of --out");
+    }
     let mb = memory_limit.unwrap_or(DEFAULT_MEMORY_LIMIT_MB);
     let memory_limit = if mb == 0.0 {
         None
@@ -163,11 +182,13 @@ fn parse_args() -> Result<Option<Args>> {
         out,
         stats,
         write_gr,
+        decompose_only,
         quiet,
         options: SolveOptions {
             simplify,
             decomposer,
             allow_cycles,
+            reachability,
             prune: !no_prune,
             timeout: timeout.as_deref().map(parse_seconds).transpose()?,
             memory_limit,
@@ -194,8 +215,55 @@ struct GymResult<'a> {
 struct StatsFile<'a> {
     name: String,
     version: &'static str,
+    /// The peak live heap of the whole process, in bytes.
+    peak_heap_bytes: Option<usize>,
     #[serde(flatten)]
     stats: &'a SolveStats,
+}
+
+/// The `--stats` file of `--decompose-only`.
+#[derive(Serialize)]
+struct DecomposeStatsFile<'a> {
+    name: String,
+    version: &'static str,
+    mode: &'static str,
+    peak_heap_bytes: Option<usize>,
+    #[serde(flatten)]
+    report: &'a DecomposeReport,
+}
+
+fn run_decompose_only(args: &Args, egraph: &EGraph, name: &str) -> Result<Status> {
+    let report = decompose_only(egraph, &args.options)?;
+    if let Some(path) = &args.stats {
+        let file = DecomposeStatsFile {
+            name: name.to_owned(),
+            version: env!("CARGO_PKG_VERSION"),
+            mode: "decompose-only",
+            peak_heap_bytes: memory::peak_bytes(),
+            report: &report,
+        };
+        write_json(path, &file)?;
+    }
+    if !args.quiet {
+        match (&report.decomposition, &report.simplify) {
+            (Some(d), Some(s)) => println!(
+                "{name}: |V| {} -> {}, |E| {} -> {}, width {} ({}), {:.3} s",
+                s.before.vertices,
+                s.after.vertices,
+                s.before.edges,
+                s.after.edges,
+                d.width,
+                d.decomposer,
+                report.times.total
+            ),
+            _ => println!("{name}: infeasible (found by simplification)"),
+        }
+    }
+    Ok(if report.infeasible {
+        Status::Infeasible
+    } else {
+        Status::Optimal
+    })
 }
 
 fn exit_code(status: Status) -> u8 {
@@ -234,6 +302,9 @@ fn run(args: Args) -> Result<Status> {
         EGraph::from_path(&args.input).with_context(|| format!("failed to load {name}"))?;
     if let Some(path) = &args.write_gr {
         write_graph(&egraph, &args.options, path)?;
+    }
+    if args.decompose_only {
+        return run_decompose_only(&args, &egraph, &name);
     }
     let start = Instant::now();
     let solution: Solution = solve(&egraph, &args.options)?;
@@ -274,6 +345,7 @@ fn run(args: Args) -> Result<Status> {
         let file = StatsFile {
             name: name.clone(),
             version: env!("CARGO_PKG_VERSION"),
+            peak_heap_bytes: memory::peak_bytes(),
             stats: &solution.stats,
         };
         write_json(path, &file)?;

@@ -27,7 +27,7 @@ fn egraph_and_circuit_brute_force_agree() {
         let esol = solve_egraph(&eg).unwrap();
         let csol = solve_circuit(circuit).unwrap();
         let greedy = greedy_dag(&eg);
-        if Sccs::new(circuit).stats().nontrivial > 0 {
+        if Sccs::new(circuit).stats().vertices_on_cycles > 0 {
             cyclic += 1;
         }
         assert_eq!(esol.is_some(), csol.is_some(), "{ctx}");
@@ -185,7 +185,11 @@ fn circuit_mutations_and_sccs() {
         let sccs = Sccs::new(&c);
         let live: Vec<VertexId> = c.vertices().collect();
         for &u in &live {
-            assert_eq!(sccs.is_cyclic(u), on_cycle(&c, u), "seed {seed}, {u}");
+            assert_eq!(sccs.on_cycle(u), on_cycle(&c, u), "seed {seed}, {u}");
+            let others = live
+                .iter()
+                .any(|&w| w != u && reaches(&c, u, w) && reaches(&c, w, u));
+            assert_eq!(sccs.in_nontrivial_scc(u), others, "seed {seed}, {u}");
             for &w in &live {
                 let same = reaches(&c, u, w) && reaches(&c, w, u);
                 assert_eq!(sccs.same_component(u, w), same, "seed {seed}, {u} {w}");

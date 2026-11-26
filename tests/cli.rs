@@ -122,6 +122,8 @@ fn options_are_accepted() {
         vec!["--decomposer", "goatd", "--goatd-budget", "0.002"],
         vec!["--no-prune", "--timeout", "100", "--memory-limit", "1000"],
         vec!["--memory-limit", "0"],
+        vec!["--reach", "all"],
+        vec!["--reach", "all", "--decomposer", "arboretum", "--no-prune"],
         vec!["--allow-cycles"],
     ] {
         let out = scratch("options.out.json");
@@ -252,6 +254,13 @@ fn exit_codes() {
     assert_eq!(run(&[fuzz, "--bogus"]).status.code(), Some(2));
     assert_eq!(run(&[fuzz, "--decomposer", "magic"]).status.code(), Some(2));
     assert_eq!(run(&[fuzz, "--rules", "9"]).status.code(), Some(2));
+    assert_eq!(run(&[fuzz, "--reach", "some"]).status.code(), Some(2));
+    assert_eq!(
+        run(&[fuzz, "--decompose-only", "--out", "x.json"])
+            .status
+            .code(),
+        Some(2)
+    );
     assert_eq!(
         run(&[fuzz, "--no-simplify", "--rules", "1"]).status.code(),
         Some(2)
@@ -302,4 +311,71 @@ fn exit_codes() {
     let r = read_json(&out);
     assert_eq!(r["dag"], 1.0);
     assert!(r["tree"].is_null());
+}
+
+#[test]
+fn decompose_only_reports_sizes_and_widths() {
+    let input = fixture("fuzz_10");
+    let input = input.to_str().unwrap();
+    let mut widths = Vec::new();
+    for extra in [
+        vec!["--no-simplify", "--decomposer", "arboretum"],
+        vec!["--decomposer", "arboretum"],
+        vec!["--goatd-budget", "0.002"],
+        vec![],
+    ] {
+        let stats = scratch("decompose-only.stats.json");
+        let mut args = vec![
+            input,
+            "--decompose-only",
+            "--stats",
+            stats.to_str().unwrap(),
+        ];
+        args.extend(&extra);
+        let o = run(&args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let s = read_json(&stats);
+        assert_eq!(s["mode"], "decompose-only");
+        assert_eq!(s["infeasible"], false);
+        let (before, after) = (&s["simplify"]["before"], &s["simplify"]["after"]);
+        let d = &s["decomposition"];
+        assert_eq!(d["graph_vertices"], after["vertices"]);
+        if extra.contains(&"--no-simplify") {
+            assert_eq!(before, after);
+        } else {
+            assert!(after["vertices"].as_u64() < before["vertices"].as_u64());
+        }
+        let runs = d["runs"].as_array().unwrap();
+        // The adaptive goatd policy runs every budget, from 1 ms to 1 s.
+        assert_eq!(
+            runs.len(),
+            if extra.is_empty() { 4 } else { 1 },
+            "{extra:?}"
+        );
+        let width = d["width"].as_u64().unwrap();
+        assert_eq!(
+            width,
+            runs.iter()
+                .map(|r| r["width"].as_u64().unwrap())
+                .min()
+                .unwrap()
+        );
+        assert!(d["nice_bags"].as_u64().unwrap() > 0);
+        widths.push(width);
+    }
+    // The same width as the full pipeline reports with the same decomposer.
+    let stats = scratch("decompose-only.full.stats.json");
+    let o = run(&[
+        input,
+        "--decomposer",
+        "arboretum",
+        "--stats",
+        stats.to_str().unwrap(),
+        "-q",
+    ]);
+    assert!(o.status.success());
+    assert_eq!(
+        read_json(&stats)["decomposition"]["width"].as_u64(),
+        Some(widths[1])
+    );
 }

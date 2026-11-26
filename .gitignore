@@ -10,3 +10,4 @@ __pycache__/
 /out/
 *.out.json
 cosmo*.csv
+/bench/

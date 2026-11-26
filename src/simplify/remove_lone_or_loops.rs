@@ -48,7 +48,7 @@ pub(super) fn run(circuit: &mut Circuit, scratch: &mut Scratch, limit: usize) ->
     let sccs = Sccs::new(circuit);
     let starts: Vec<VertexId> = circuit
         .vertices()
-        .filter(|&c| circuit.gate(c) != Gate::Variable && sccs.is_cyclic(c))
+        .filter(|&c| circuit.gate(c) != Gate::Variable && sccs.on_cycle(c))
         .collect();
     for c in starts {
         while circuit.is_alive(c) {

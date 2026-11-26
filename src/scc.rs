@@ -1,9 +1,15 @@
 //! Strongly connected components of a circuit.
 //!
-//! A vertex is *cyclic* if it lies on a directed cycle: its strongly connected component (SCC)
-//! has more than one vertex, or it has a self-loop. Any path between two vertices of one SCC
-//! stays inside that SCC, so acyclicity only has to be tracked between cyclic vertices of the
-//! same SCC, along edges inside it.
+//! Two notions are used and named separately:
+//!
+//! - a vertex is **in a nontrivial SCC** ([`Sccs::in_nontrivial_scc`]) if its strongly
+//!   connected component (SCC) has at least two vertices;
+//! - a vertex is **on a cycle** ([`Sccs::on_cycle`]) if it lies on a directed cycle: it is in a
+//!   nontrivial SCC, or it has a self-loop.
+//!
+//! Any path between two vertices of one SCC stays inside that SCC, so the DP only tracks
+//! reachability between vertices of the same nontrivial SCC, along edges inside it; self-loops
+//! are handled by a separate flag (`docs/dp.md` §2.4).
 
 use crate::circuit::{Circuit, VertexId};
 
@@ -24,12 +30,17 @@ impl SccId {
 pub struct SccStats {
     /// Number of SCCs.
     pub components: usize,
-    /// Number of cyclic SCCs (more than one vertex, or a self-loop).
+    /// Number of nontrivial SCCs (at least two vertices).
     pub nontrivial: usize,
+    /// Number of singleton SCCs whose vertex has a self-loop.
+    pub self_loop_singletons: usize,
     /// Number of vertices in the largest SCC.
     pub largest: usize,
-    /// Number of cyclic vertices.
-    pub cyclic_vertices: usize,
+    /// Number of vertices in nontrivial SCCs.
+    pub vertices_in_nontrivial: usize,
+    /// Number of vertices on a directed cycle: those in nontrivial SCCs plus the self-loop
+    /// singletons.
+    pub vertices_on_cycles: usize,
 }
 
 const NONE: u32 = u32::MAX;
@@ -42,7 +53,8 @@ const NONE: u32 = u32::MAX;
 #[derive(Clone, Debug)]
 pub struct Sccs {
     component: Vec<u32>,
-    cyclic: Vec<bool>,
+    /// Per SCC: whether its vertex has a self-loop (only recorded for singletons).
+    self_loop: Vec<bool>,
     offsets: Vec<usize>,
     members: Vec<VertexId>,
 }
@@ -58,7 +70,7 @@ impl Sccs {
         let mut stack: Vec<VertexId> = Vec::new();
         let mut members: Vec<VertexId> = Vec::new();
         let mut offsets = vec![0usize];
-        let mut cyclic = Vec::new();
+        let mut self_loop = Vec::new();
         let mut next_index = 0u32;
         // DFS call stack: (vertex, position in its output list).
         let mut call: Vec<(VertexId, usize)> = Vec::new();
@@ -92,7 +104,7 @@ impl Sccs {
                     lowlink[parent.index()] = lowlink[parent.index()].min(lowlink[v.index()]);
                 }
                 if lowlink[v.index()] == index[v.index()] {
-                    let id = cyclic.len() as u32;
+                    let id = self_loop.len() as u32;
                     let first = members.len();
                     loop {
                         let w = stack.pop().expect("Tarjan stack underflow");
@@ -105,14 +117,14 @@ impl Sccs {
                     }
                     members[first..].sort_unstable();
                     let size = members.len() - first;
-                    cyclic.push(size > 1 || circuit.has_self_loop(v));
+                    self_loop.push(size == 1 && circuit.has_self_loop(v));
                     offsets.push(members.len());
                 }
             }
         }
         Self {
             component,
-            cyclic,
+            self_loop,
             offsets,
             members,
         }
@@ -120,7 +132,7 @@ impl Sccs {
 
     /// The number of SCCs.
     pub fn num_components(&self) -> usize {
-        self.cyclic.len()
+        self.self_loop.len()
     }
 
     /// The SCC of the live vertex `v`.
@@ -141,15 +153,31 @@ impl Sccs {
         self.offsets[c.index() + 1] - self.offsets[c.index()]
     }
 
-    /// Whether SCC `c` contains a directed cycle (more than one vertex, or a self-loop).
-    pub fn is_component_cyclic(&self, c: SccId) -> bool {
-        self.cyclic[c.index()]
+    /// Whether SCC `c` is nontrivial: it has at least two vertices.
+    #[inline]
+    pub fn is_nontrivial(&self, c: SccId) -> bool {
+        self.size(c) > 1
     }
 
-    /// Whether `v` lies on a directed cycle.
+    /// Whether SCC `c` contains a directed cycle: it is nontrivial, or its single vertex has a
+    /// self-loop.
     #[inline]
-    pub fn is_cyclic(&self, v: VertexId) -> bool {
-        self.cyclic[self.component(v).index()]
+    pub fn contains_cycle(&self, c: SccId) -> bool {
+        self.is_nontrivial(c) || self.self_loop[c.index()]
+    }
+
+    /// Whether the live vertex `v` is in a nontrivial SCC (at least two vertices). A self-loop
+    /// alone does not count; see [`on_cycle`](Self::on_cycle).
+    #[inline]
+    pub fn in_nontrivial_scc(&self, v: VertexId) -> bool {
+        self.is_nontrivial(self.component(v))
+    }
+
+    /// Whether the live vertex `v` lies on a directed cycle: it is in a nontrivial SCC, or it
+    /// has a self-loop.
+    #[inline]
+    pub fn on_cycle(&self, v: VertexId) -> bool {
+        self.contains_cycle(self.component(v))
     }
 
     /// Whether `u` and `v` are in the same SCC.
@@ -167,11 +195,14 @@ impl Sccs {
         for c in 0..self.num_components() {
             let c = SccId(c as u32);
             s.largest = s.largest.max(self.size(c));
-            if self.is_component_cyclic(c) {
+            if self.is_nontrivial(c) {
                 s.nontrivial += 1;
-                s.cyclic_vertices += self.size(c);
+                s.vertices_in_nontrivial += self.size(c);
+            } else if self.self_loop[c.index()] {
+                s.self_loop_singletons += 1;
             }
         }
+        s.vertices_on_cycles = s.vertices_in_nontrivial + s.self_loop_singletons;
         s
     }
 }
@@ -197,10 +228,11 @@ mod tests {
         let s = Sccs::new(&c);
         assert_eq!(s.num_components(), 4);
         assert!(s.same_component(v[0], v[2]));
-        assert!(s.is_cyclic(v[1]));
-        assert!(!s.is_cyclic(v[3]));
-        assert!(!s.is_cyclic(c.root()));
-        assert!(s.is_cyclic(v[4]));
+        assert!(s.on_cycle(v[1]) && s.in_nontrivial_scc(v[1]));
+        assert!(!s.on_cycle(v[3]) && !s.in_nontrivial_scc(v[3]));
+        assert!(!s.on_cycle(c.root()));
+        // A self-loop singleton is on a cycle but not in a nontrivial SCC.
+        assert!(s.on_cycle(v[4]) && !s.in_nontrivial_scc(v[4]));
         assert_eq!(s.members(s.component(v[1])), &v[0..3]);
         // Reverse topological numbering.
         for u in c.vertices() {
@@ -210,8 +242,15 @@ mod tests {
         }
         let st = s.stats();
         assert_eq!(
-            (st.components, st.nontrivial, st.largest, st.cyclic_vertices),
-            (4, 2, 3, 4)
+            (
+                st.components,
+                st.nontrivial,
+                st.self_loop_singletons,
+                st.largest,
+                st.vertices_in_nontrivial,
+                st.vertices_on_cycles
+            ),
+            (4, 1, 1, 3, 3, 4)
         );
     }
 }

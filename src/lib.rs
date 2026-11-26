@@ -65,9 +65,13 @@ pub mod solve;
 pub use circuit::{Circuit, CircuitStats, Gate, Provenance, VertexId};
 pub use convert::Conversion;
 pub use decompose::{Decomposer, TreeDecomposition, UndirectedGraph};
+pub use dp::Reachability;
 pub use egraph::{Class, ClassIdx, EGraph, EGraphBuilder, Extraction, Node, NodeIdx};
 pub use error::{CheckError, Error, Result};
 pub use nice::{BagKind, Colouring, NiceTreeDecomposition};
 pub use scc::{SccId, SccStats, Sccs};
 pub use simplify::{Rule, SimplifyOptions, SimplifyStats};
-pub use solve::{DecomposerChoice, GoatdPolicy, Solution, SolveOptions, SolveStats, Status, solve};
+pub use solve::{
+    DecomposeReport, DecomposerChoice, GoatdPolicy, Solution, SolveOptions, SolveStats, Status,
+    decompose_only, solve,
+};

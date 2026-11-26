@@ -66,14 +66,40 @@ pub fn pruning_bound(upper: f64) -> f64 {
     upper * (1.0 + PRUNING_RELATIVE_TOLERANCE) + PRUNING_ABSOLUTE_TOLERANCE
 }
 
-/// The default memory limit of the DP: 4 GiB.
-pub const DEFAULT_MEMORY_LIMIT: usize = 4 << 30;
+/// The default memory limit of the DP: 4 GiB (on 32-bit targets, whose address space is at
+/// most 4 GiB anyway, `usize::MAX`).
+pub const DEFAULT_MEMORY_LIMIT: usize = if usize::BITS >= 64 {
+    // Lossless: `usize` has at least 64 bits here.
+    (4u64 << 30) as usize
+} else {
+    usize::MAX
+};
+
+/// Which pairs of true bag vertices the DP's summary tracks reachability between
+/// (`docs/dp.md` §3).
+///
+/// Both settings give the same optimum; [`Scc`](Self::Scc) is never slower and usually much
+/// faster. [`All`](Self::All) exists for comparison with the summary of the 2024 preprint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reachability {
+    /// Only between vertices of the same nontrivial SCC, along edges inside it (the default).
+    /// Any path between two vertices of one SCC stays inside it, so no cycle is missed.
+    #[default]
+    Scc,
+    /// Between all true bag vertices, along all edges (the summary of the 2024 preprint).
+    /// Implemented by treating the whole circuit as a single nontrivial SCC, for which the
+    /// argument of `docs/dp.md` holds unchanged.
+    All,
+}
 
 /// Options of [`solve`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DpOptions {
     /// Allow cycles: drop the acyclicity requirement (`docs/dp.md` §1.8).
     pub allow_cycles: bool,
+    /// Which reachability the summary tracks (irrelevant with `allow_cycles`).
+    pub reachability: Reachability,
     /// The pruning bound: candidates whose represented evaluation costs more than this are
     /// dropped. It must be at least the optimum (or `None` for no pruning); see
     /// [`pruning_bound`].
@@ -94,11 +120,12 @@ pub struct DpOptions {
 }
 
 impl Default for DpOptions {
-    /// Acyclic, no pruning, no deadline or work limit, a memory limit of
+    /// Acyclic, SCC reachability, no pruning, no deadline or work limit, a memory limit of
     /// [`DEFAULT_MEMORY_LIMIT`].
     fn default() -> Self {
         Self {
             allow_cycles: false,
+            reachability: Reachability::Scc,
             bound: None,
             deadline: None,
             max_candidates: None,
@@ -248,9 +275,10 @@ struct VertexInfo {
     cost: f64,
     /// Bit position in bag masks.
     colour: u32,
-    /// Its SCC.
+    /// Its SCC (0 for every vertex with [`Reachability::All`]).
     scc: u32,
-    /// In an SCC of at least two vertices.
+    /// In an SCC of at least two vertices (every vertex with [`Reachability::All`]): its
+    /// reachability is tracked.
     cyclic: bool,
     self_loop: bool,
 }
@@ -415,6 +443,7 @@ impl<'a> Dp<'a> {
         colouring: &Colouring,
         options: &DpOptions,
     ) -> Self {
+        let all = options.reachability == Reachability::All;
         let info = circuit
             .vertices()
             .map(|v| {
@@ -423,8 +452,9 @@ impl<'a> Dp<'a> {
                     gate: circuit.gate(v),
                     cost: circuit.cost(v),
                     colour: colouring.colour(v.0),
-                    scc: scc.0,
-                    cyclic: sccs.size(scc) > 1,
+                    // With `Reachability::All`, the whole circuit acts as one nontrivial SCC.
+                    scc: if all { 0 } else { scc.0 },
+                    cyclic: all || sccs.is_nontrivial(scc),
                     self_loop: circuit.has_self_loop(v),
                 }
             })

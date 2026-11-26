@@ -233,7 +233,7 @@ fn ordered_components(circuit: &Circuit, removed: &[VertexId]) -> Vec<OrderedCom
     let reduced = &reduced;
     let mut components: Vec<OrderedComponent> = (0..sccs.num_components())
         .map(|c| SccId(c as u32))
-        .filter(|&c| sccs.is_component_cyclic(c))
+        .filter(|&c| sccs.contains_cycle(c))
         .map(|c| {
             let members = sccs.members(c).to_vec();
             let edges = members

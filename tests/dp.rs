@@ -25,7 +25,8 @@ use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
 use egraph_tw_extraction::simplify::simplify;
 use egraph_tw_extraction::{
     Circuit, DecomposerChoice, EGraph, Error, Gate, GoatdPolicy, NiceTreeDecomposition, NodeIdx,
-    Provenance, Rule, Sccs, SimplifyOptions, Solution, SolveOptions, Status, VertexId, solve,
+    Provenance, Reachability, Rule, Sccs, SimplifyOptions, Solution, SolveOptions, Status,
+    VertexId, solve,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -272,17 +273,24 @@ fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
             let expected = if allow_cycles { cyclic_opt } else { opt };
             let mut costs = Vec::new();
             for (name, simplify) in simplifications(allow_cycles) {
-                // Random decompositions for every configuration, with and without pruning.
-                for (k, prune) in [(0, true), (1, false)] {
+                // Random decompositions for every configuration, with and without pruning,
+                // and with reachability between all true bag vertices.
+                for (k, prune, reachability) in [
+                    (0, true, Reachability::Scc),
+                    (1, false, Reachability::Scc),
+                    (2, true, Reachability::All),
+                ] {
                     let options = SolveOptions {
                         simplify: simplify.clone(),
                         decomposer: random_choice(seed * 31 + k),
                         allow_cycles,
+                        reachability,
                         prune,
                         ..SolveOptions::default()
                     };
                     let c = format!(
-                        "{name}, random td {k}, prune {prune}, cycles {allow_cycles}, {ctx}"
+                        "{name}, random td {k}, prune {prune}, reach {reachability:?}, \
+                         cycles {allow_cycles}, {ctx}"
                     );
                     let sol = run(&eg, &options, &c);
                     check_solution(&eg, &sol, expected, allow_cycles, &c);
@@ -481,14 +489,22 @@ fn circuit_sweep(seeds: std::ops::Range<u64>) {
                 c.compact();
                 let opt = relaxed_optimum(&c, allow_cycles);
                 feasible += usize::from(opt.is_some());
-                for k in 0..4 {
+                for k in 0..6 {
                     let options = DpOptions {
                         allow_cycles,
                         // Pruning with the optimum itself as the bound must not lose it.
                         bound: opt.filter(|_| k % 2 == 1),
+                        reachability: if k < 4 {
+                            Reachability::Scc
+                        } else {
+                            Reachability::All
+                        },
                         ..DpOptions::default()
                     };
-                    let ctx = format!("seed {seed}, {name}, td {k}, cycles {allow_cycles}\n{c:?}");
+                    let ctx = format!(
+                        "seed {seed}, {name}, td {k}, {:?}, cycles {allow_cycles}\n{c:?}",
+                        options.reachability
+                    );
                     let outcome = dp_on_circuit(&c, seed * 7 + k, &options)
                         .unwrap_or_else(|e| panic!("{e}\n{ctx}"));
                     check_dp_outcome(&c, outcome, opt, allow_cycles, &ctx);

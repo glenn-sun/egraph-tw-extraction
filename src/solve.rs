@@ -53,7 +53,9 @@ use crate::convert::Conversion;
 use crate::decompose::{
     Arboretum, Decomposer, Goatd, GoatdBudget, PaceTd, TreeDecomposition, UndirectedGraph,
 };
-use crate::dp::{self, DpOptions, DpOutcome, DpStats, Limit, costs_match, pruning_bound};
+use crate::dp::{
+    self, DpOptions, DpOutcome, DpStats, Limit, Reachability, costs_match, pruning_bound,
+};
 use crate::egraph::{EGraph, Extraction};
 use crate::error::{Error, Result};
 use crate::extract::{extraction_from_nodes, extraction_from_nodes_allow_cycles};
@@ -191,6 +193,9 @@ pub struct SolveOptions {
     pub decomposer: DecomposerChoice,
     /// Allow cyclic extractions (the setting of Goharshady, Lam and Parreaux, OOPSLA 2024).
     pub allow_cycles: bool,
+    /// Which reachability the DP's summary tracks ([`Reachability::Scc`] by default;
+    /// [`Reachability::All`] only for comparison, it gives the same optimum more slowly).
+    pub reachability: Reachability,
     /// Prune the DP with the greedy extraction's cost.
     pub prune: bool,
     /// Overall wall-clock limit. Simplification and the DP stop when it passes; a running
@@ -204,12 +209,13 @@ pub struct SolveOptions {
 
 impl Default for SolveOptions {
     /// All simplification rules, goatd with the default [`GoatdPolicy`], acyclic extraction,
-    /// pruning on, no timeout, a memory limit of 4 GiB.
+    /// SCC reachability, pruning on, no timeout, a memory limit of 4 GiB.
     fn default() -> Self {
         Self {
             simplify: SimplifyOptions::all(),
             decomposer: DecomposerChoice::default(),
             allow_cycles: false,
+            reachability: Reachability::Scc,
             prune: true,
             timeout: None,
             memory_limit: Some(dp::DEFAULT_MEMORY_LIMIT),
@@ -226,6 +232,17 @@ pub struct EGraphStats {
     pub nodes: usize,
     /// Number of root e-classes.
     pub roots: usize,
+}
+
+impl EGraphStats {
+    /// The size of `egraph`.
+    pub fn of(egraph: &EGraph) -> Self {
+        Self {
+            classes: egraph.num_classes(),
+            nodes: egraph.num_nodes(),
+            roots: egraph.roots().len(),
+        }
+    }
 }
 
 /// One run of a decomposition backend.
@@ -310,6 +327,10 @@ pub struct SolveStats {
     pub status: Status,
     /// Whether cycles were allowed.
     pub allow_cycles: bool,
+    /// The reachability tracked by the DP.
+    pub reachability: Reachability,
+    /// Whether pruning with the greedy cost was enabled.
+    pub prune: bool,
     /// The input size.
     pub egraph: EGraphStats,
     /// The DAG cost of the greedy extraction, if one exists.
@@ -374,11 +395,9 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     let mut stats = SolveStats {
         status: Status::Optimal,
         allow_cycles: options.allow_cycles,
-        egraph: EGraphStats {
-            classes: egraph.num_classes(),
-            nodes: egraph.num_nodes(),
-            roots: egraph.roots().len(),
-        },
+        reachability: options.reachability,
+        prune: options.prune,
+        egraph: EGraphStats::of(egraph),
         greedy_cost: None,
         pruning_bound: None,
         simplify: None,
@@ -425,17 +444,7 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
 
     // 3. Simplify.
     let t = Instant::now();
-    let mut simplify_options = options.simplify.clone();
-    simplify_options.allow_cycles = options.allow_cycles;
-    if let Some(d) = deadline {
-        let remaining = d.saturating_duration_since(Instant::now());
-        simplify_options.time_limit = Some(
-            simplify_options
-                .time_limit
-                .map_or(remaining, |l| l.min(remaining)),
-        );
-    }
-    let simplified = simplify(&mut circuit, &simplify_options);
+    let simplified = simplify_for(&mut circuit, options, deadline);
     times.simplify = secs(t);
     match simplified {
         Ok(s) => stats.simplify = Some(s),
@@ -497,6 +506,7 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
             let t = Instant::now();
             let dp_options = DpOptions {
                 allow_cycles: options.allow_cycles,
+                reachability: options.reachability,
                 bound,
                 deadline,
                 max_candidates,
@@ -631,6 +641,133 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
         greedy,
         Some(extraction),
     ))
+}
+
+/// Runs the simplification rules of `options` on `circuit`, stopping at `deadline`.
+fn simplify_for(
+    circuit: &mut crate::Circuit,
+    options: &SolveOptions,
+    deadline: Option<Instant>,
+) -> Result<SimplifyStats> {
+    let mut simplify_options = options.simplify.clone();
+    simplify_options.allow_cycles = options.allow_cycles;
+    if let Some(d) = deadline {
+        let remaining = d.saturating_duration_since(Instant::now());
+        simplify_options.time_limit = Some(
+            simplify_options
+                .time_limit
+                .map_or(remaining, |l| l.min(remaining)),
+        );
+    }
+    simplify(circuit, &simplify_options)
+}
+
+/// The result of [`decompose_only`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DecomposeReport {
+    /// Whether simplification proved that no solution exists (then nothing was decomposed).
+    pub infeasible: bool,
+    /// The input size.
+    pub egraph: EGraphStats,
+    /// Simplification: sizes before and after, per-rule statistics (absent if infeasible).
+    /// Without simplification, `before` and `after` are both the converted circuit.
+    pub simplify: Option<SimplifyStats>,
+    /// SCCs of the (simplified) circuit.
+    pub sccs: Option<SccStats>,
+    /// The decomposition. With goatd's adaptive policy, every budget of the schedule is run
+    /// (see [`decompose_only`]); `width` and the bag counts are those of the narrowest.
+    pub decomposition: Option<DecompositionStats>,
+    /// Time per stage (only `convert`, `simplify`, `sccs`, `decompose`, `nice` and `total`).
+    pub times: StageTimes,
+}
+
+/// Runs the stages of [`solve`] up to the tree decomposition, without the DP: conversion,
+/// simplification (as configured by `options`), SCCs and the decomposition of the circuit's
+/// graph, and reports their statistics. Meant for measuring the effect of simplification on
+/// circuit size and width.
+///
+/// With goatd under its adaptive [`GoatdPolicy`] there is no DP to decide whether a larger
+/// budget is worth it, so every budget of the schedule runs (by default 1 ms, 10 ms, 100 ms
+/// and 1 s of work) and the narrowest decomposition is reported, which is the one the DP
+/// would see after the last escalation. Other backends run once. The nice tree decomposition
+/// is built (if the width is at most 63) to report its bag and join counts.
+/// [`SolveOptions::timeout`] only limits simplification; a running decomposition backend
+/// cannot be interrupted.
+///
+/// # Errors
+/// A failure of the decomposition backend, or of building the nice decomposition.
+pub fn decompose_only(egraph: &EGraph, options: &SolveOptions) -> Result<DecomposeReport> {
+    let start = Instant::now();
+    let deadline = options.timeout.map(|t| start + t);
+    let mut times = StageTimes::default();
+    let mut report = DecomposeReport {
+        infeasible: false,
+        egraph: EGraphStats::of(egraph),
+        simplify: None,
+        sccs: None,
+        decomposition: None,
+        times,
+    };
+
+    let t = Instant::now();
+    let mut circuit = Conversion::new(egraph).circuit;
+    times.convert = secs(t);
+    let t = Instant::now();
+    let simplified = simplify_for(&mut circuit, options, deadline);
+    times.simplify = secs(t);
+    match simplified {
+        Ok(s) => report.simplify = Some(s),
+        Err(Error::Unsatisfiable) => {
+            report.infeasible = true;
+            times.total = secs(start);
+            report.times = times;
+            return Ok(report);
+        }
+        Err(e) => return Err(e),
+    }
+    let t = Instant::now();
+    report.sccs = Some(Sccs::new(&circuit).stats());
+    times.sccs = secs(t);
+
+    let graph = UndirectedGraph::from_circuit(&circuit)?;
+    let mut schedule = Schedule::new(&options.decomposer)?;
+    let mut dstats = DecompositionStats {
+        decomposer: schedule.name().to_owned(),
+        graph_vertices: graph.num_vertices(),
+        graph_edges: graph.num_edges(),
+        ..DecompositionStats::default()
+    };
+    let mut best: Option<TreeDecomposition> = None;
+    loop {
+        let t = Instant::now();
+        let td = schedule.decompose(&graph)?;
+        dstats.runs.push(DecomposerRun {
+            budget: schedule.budget().map(|b| b.as_secs_f64()),
+            width: td.width(),
+            seconds: secs(t),
+        });
+        times.decompose += secs(t);
+        if best.as_ref().is_none_or(|b| td.width() < b.width()) {
+            best = Some(td);
+        }
+        if !schedule.advance() {
+            break;
+        }
+    }
+    let td = best.expect("a decomposition");
+    dstats.width = td.width();
+    dstats.bags = td.num_bags();
+    if td.width() <= MAX_WIDTH {
+        let t = Instant::now();
+        let nice = NiceTreeDecomposition::new(&graph, &td, circuit.root().0)?;
+        dstats.nice_bags = nice.num_bags();
+        dstats.joins = nice.num_joins();
+        times.nice = secs(t);
+    }
+    report.decomposition = Some(dstats);
+    times.total = secs(start);
+    report.times = times;
+    Ok(report)
 }
 
 /// In acyclic mode, greedy finds an extraction exactly when one exists, so an infeasible
