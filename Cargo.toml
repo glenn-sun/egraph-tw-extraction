@@ -25,8 +25,10 @@ goatd = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 rand = { version = "0.9", default-features = false, features = ["std"] }
 rand_chacha = "0.9"
+rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+smallvec = { version = "1.13", features = ["union", "const_generics"] }
 thiserror = "2"
 
 # The ILP solver (HiGHS, built from source with cmake and a C++ compiler) is optional.
@@ -46,3 +48,8 @@ debug-assertions = false
 
 [profile.dev.package.arboretum-td]
 opt-level = 3
+
+# The randomized test sweeps run the whole pipeline tens of thousands of times; light
+# optimization makes them several times faster while keeping debug assertions.
+[profile.test]
+opt-level = 1

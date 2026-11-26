@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use egraph_tw_extraction::brute_force::solve_egraph;
 use egraph_tw_extraction::greedy::greedy_dag;
-use egraph_tw_extraction::{Conversion, EGraph, Extraction, Sccs};
+use egraph_tw_extraction::{Conversion, EGraph, Extraction, Sccs, SolveOptions, Status, solve};
 
 /// Fixture name and its optimal DAG cost (cross-checked against an independent solver).
 const FIXTURES: &[(&str, f64)] = &[
@@ -68,6 +68,11 @@ fn fixtures_load_convert_and_extract() {
         sol.extraction.check(&eg).unwrap();
         assert_close(sol.cost, optimum, name);
         assert_close(sol.extraction.dag_cost(&eg), optimum, name);
+        // The pipeline finds the same optimum.
+        let dp = solve(&eg, &SolveOptions::default()).unwrap();
+        assert_eq!(dp.status, Status::Optimal, "{name}");
+        assert_close(dp.dag_cost.unwrap(), optimum, name);
+
         let eval = conv.evaluation_of(&eg, &sol.extraction);
         assert!(conv.circuit.is_valid_evaluation(&eval), "{name}");
         assert!(conv.circuit.is_acyclic_evaluation(&eval), "{name}");

@@ -20,7 +20,7 @@ impl SccId {
 }
 
 /// Summary statistics of the SCCs of a circuit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SccStats {
     /// Number of SCCs.
     pub components: usize,

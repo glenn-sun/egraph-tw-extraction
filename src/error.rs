@@ -60,6 +60,11 @@ pub enum Error {
     #[error("no acyclic extraction exists")]
     Unsatisfiable,
 
+    /// An internal consistency check failed: the inputs of a step do not belong together, or
+    /// a result failed its independent check. This indicates a bug.
+    #[error("internal error: {0}")]
+    Internal(String),
+
     /// An external solver failed or returned an unusable answer.
     #[error("solver error: {0}")]
     Solver(String),
