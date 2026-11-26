@@ -23,6 +23,7 @@ anyhow = "1"
 arboretum-td = "0.1.0"
 goatd = "0.3"
 indexmap = { version = "2", features = ["serde"] }
+pico-args = { version = "0.5", features = ["eq-separator"] }
 rand = { version = "0.9", default-features = false, features = ["std"] }
 rand_chacha = "0.9"
 rustc-hash = "2"

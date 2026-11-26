@@ -1,35 +1,316 @@
-//! Command-line interface (preliminary): loads an e-graph, prints statistics and the cost of a
-//! greedy DAG extraction.
+//! Command-line interface: optimal extraction of an e-graph in the egraph-serialize JSON format,
+//! with output in extraction-gym's result format. Run with `--help` for usage.
 
-use anyhow::{Context, bail};
-use egraph_tw_extraction::{Conversion, EGraph, Sccs, greedy};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let (Some(path), None) = (args.next(), args.next()) else {
-        bail!("usage: egraph-tw-extraction <egraph.json>");
+use anyhow::{Context, Result, anyhow, bail};
+use egraph_tw_extraction::decompose::pace;
+use egraph_tw_extraction::memory::CountingAllocator;
+use egraph_tw_extraction::simplify::simplify;
+use egraph_tw_extraction::{
+    Conversion, DecomposerChoice, EGraph, Extraction, GoatdPolicy, SimplifyOptions, Solution,
+    SolveOptions, SolveStats, Status, UndirectedGraph, solve,
+};
+use indexmap::IndexMap;
+use serde::Serialize;
+
+/// Counting live heap bytes lets the DP enforce `--memory-limit` against actual usage.
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// The default of `--memory-limit`, in MiB.
+const DEFAULT_MEMORY_LIMIT_MB: f64 = 4096.0;
+
+const HELP: &str = "\
+egraph-tw-extraction: optimal acyclic e-graph extraction via treewidth
+
+USAGE:
+    egraph-tw-extraction <INPUT.json> [OPTIONS]
+
+INPUT is an e-graph in the egraph-serialize JSON format (as used by extraction-gym).
+
+OPTIONS:
+    --out <FILE>            Write the result in extraction-gym's format (name, extractor,
+                            tree, dag, micros) plus `status`, `fallback` and `choices`
+                            (the chosen e-node of each e-class)
+    --stats <FILE>          Write statistics as JSON: circuit sizes before and after
+                            simplification, per-rule removals, SCCs, decomposition width,
+                            bags and joins, DP states, time per stage, status
+    --decomposer <D>        goatd (default), arboretum, or pace:<FILE.td> (a PACE tree
+                            decomposition of the simplified circuit's graph; see --write-gr)
+    --goatd-budget <S>      Run goatd once with a work budget of S seconds instead of the
+                            adaptive policy (1 ms, escalating up to 1 s for wide graphs)
+    --no-simplify           Skip the simplification rules
+    --rules <LIST>          Apply only these simplification rules: comma-separated names or
+                            numbers 1-7 (remove-unreachable, contract-indegree-one,
+                            contract-same-gate, same-gate-no-shortcut, factoring,
+                            remove-lone-or-loops, collect-variables), `all` or `none`
+    --allow-cycles          Allow cyclic extractions (no acyclicity requirement)
+    --no-prune              Do not prune the DP with the greedy upper bound
+    --timeout <S>           Stop after S seconds (wall clock)
+    --memory-limit <MB>     Stop before the process's heap would exceed MB mebibytes
+                            (default 4096; 0 for no limit). Checked by the DP, which uses
+                            nearly all of the memory
+    --write-gr <FILE>       Write the simplified circuit's graph in PACE .gr format (for an
+                            external tree decomposition solver), then solve as usual
+    -q, --quiet             Do not print the summary line
+    -h, --help              Print this help
+    -V, --version           Print the version
+
+EXIT STATUS:
+    0   optimal extraction found
+    1   error (unreadable input, bad decomposition file, internal error)
+    2   invalid command line
+    10  infeasible: no acyclic extraction exists (with --allow-cycles: no extraction)
+    11  timeout
+    12  the tree decomposition is too wide (width above 63)
+    13  memory limit exceeded
+
+On a status other than optimal, --out still gets a file: its `status` field says why, and if
+a greedy extraction exists it is written with `fallback: true` (it is not optimal); otherwise
+`tree` and `dag` are null.
+";
+
+/// Parsed command line.
+struct Args {
+    input: PathBuf,
+    out: Option<PathBuf>,
+    stats: Option<PathBuf>,
+    write_gr: Option<PathBuf>,
+    quiet: bool,
+    options: SolveOptions,
+}
+
+fn parse_path(s: &OsStr) -> Result<PathBuf, &'static str> {
+    Ok(s.into())
+}
+
+fn parse_seconds(s: &str) -> Result<Duration> {
+    let secs: f64 = s
+        .parse()
+        .with_context(|| format!("invalid number of seconds {s:?}"))?;
+    Duration::try_from_secs_f64(secs).map_err(|_| anyhow!("invalid number of seconds {s:?}"))
+}
+
+fn parse_args() -> Result<Option<Args>> {
+    let mut args = pico_args::Arguments::from_env();
+    if args.contains(["-h", "--help"]) {
+        print!("{HELP}");
+        return Ok(None);
+    }
+    if args.contains(["-V", "--version"]) {
+        println!("egraph-tw-extraction {}", env!("CARGO_PKG_VERSION"));
+        return Ok(None);
+    }
+    let out = args.opt_value_from_os_str("--out", parse_path)?;
+    let stats = args.opt_value_from_os_str("--stats", parse_path)?;
+    let write_gr = args.opt_value_from_os_str("--write-gr", parse_path)?;
+    let decomposer: Option<String> = args.opt_value_from_str("--decomposer")?;
+    let goatd_budget: Option<String> = args.opt_value_from_str("--goatd-budget")?;
+    let no_simplify = args.contains("--no-simplify");
+    let rules: Option<String> = args.opt_value_from_str("--rules")?;
+    let allow_cycles = args.contains("--allow-cycles");
+    let no_prune = args.contains("--no-prune");
+    let timeout: Option<String> = args.opt_value_from_str("--timeout")?;
+    let memory_limit: Option<f64> = args.opt_value_from_str("--memory-limit")?;
+    let quiet = args.contains(["-q", "--quiet"]);
+    let input: PathBuf = args
+        .free_from_os_str(parse_path)
+        .map_err(|_| anyhow!("missing input file (see --help)"))?;
+    let rest = args.finish();
+    if !rest.is_empty() {
+        bail!("unexpected arguments {rest:?} (see --help)");
+    }
+
+    let simplify = match (no_simplify, rules) {
+        (true, Some(_)) => bail!("--no-simplify and --rules cannot be combined"),
+        (true, None) => SimplifyOptions::none(),
+        (false, Some(list)) => SimplifyOptions::from_rule_list(&list)?,
+        (false, None) => SimplifyOptions::all(),
     };
-    let egraph = EGraph::from_path(&path).with_context(|| format!("failed to load {path}"))?;
-    println!(
-        "e-graph: {} e-nodes, {} e-classes, {} roots",
-        egraph.num_nodes(),
-        egraph.num_classes(),
-        egraph.roots().len()
-    );
-
-    let conversion = Conversion::new(&egraph);
-    println!("circuit: {}", conversion.circuit.stats());
-    let sccs = Sccs::new(&conversion.circuit).stats();
-    println!(
-        "SCCs: {} ({} cyclic, largest {}, {} cyclic vertices)",
-        sccs.components, sccs.nontrivial, sccs.largest, sccs.cyclic_vertices
-    );
-
-    let Some(extraction) = greedy::greedy_dag(&egraph) else {
-        bail!("no acyclic extraction exists");
+    let mut policy = GoatdPolicy::default();
+    if let Some(b) = &goatd_budget {
+        let budget = parse_seconds(b)?;
+        if budget.is_zero() {
+            bail!("--goatd-budget must be positive");
+        }
+        policy = GoatdPolicy::fixed(budget);
+    }
+    let decomposer = match decomposer.as_deref() {
+        None | Some("goatd") => DecomposerChoice::Goatd(policy),
+        Some(other) if goatd_budget.is_some() => {
+            bail!("--goatd-budget only applies to goatd, not {other:?}")
+        }
+        Some("arboretum") => DecomposerChoice::Arboretum,
+        Some(d) => match d.strip_prefix("pace:") {
+            Some(path) if !path.is_empty() => DecomposerChoice::Pace(path.into()),
+            _ => bail!("unknown decomposer {d:?} (expected goatd, arboretum or pace:<file.td>)"),
+        },
     };
-    extraction.check(&egraph)?;
-    println!("greedy dag cost: {}", extraction.dag_cost(&egraph));
-    println!("greedy tree cost: {}", extraction.tree_cost(&egraph));
+    let mb = memory_limit.unwrap_or(DEFAULT_MEMORY_LIMIT_MB);
+    let memory_limit = if mb == 0.0 {
+        None
+    } else if mb > 0.0 && mb.is_finite() {
+        Some((mb * 1024.0 * 1024.0) as usize)
+    } else {
+        bail!("invalid --memory-limit {mb}");
+    };
+    Ok(Some(Args {
+        input,
+        out,
+        stats,
+        write_gr,
+        quiet,
+        options: SolveOptions {
+            simplify,
+            decomposer,
+            allow_cycles,
+            prune: !no_prune,
+            timeout: timeout.as_deref().map(parse_seconds).transpose()?,
+            memory_limit,
+        },
+    }))
+}
+
+/// The `--out` file: extraction-gym's fields first, then ours.
+#[derive(Serialize)]
+struct GymResult<'a> {
+    name: String,
+    extractor: &'static str,
+    tree: Option<f64>,
+    dag: Option<f64>,
+    micros: u128,
+    status: Status,
+    /// Whether the extraction is the greedy fallback rather than an optimal one.
+    fallback: bool,
+    choices: Option<IndexMap<&'a str, &'a str>>,
+}
+
+/// The `--stats` file.
+#[derive(Serialize)]
+struct StatsFile<'a> {
+    name: String,
+    version: &'static str,
+    #[serde(flatten)]
+    stats: &'a SolveStats,
+}
+
+fn exit_code(status: Status) -> u8 {
+    match status {
+        Status::Optimal => 0,
+        Status::Infeasible => 10,
+        Status::Timeout => 11,
+        Status::WidthTooLarge => 12,
+        Status::OutOfMemory => 13,
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Writes the graph of the simplified circuit, as [`solve`] will decompose it.
+fn write_graph(egraph: &EGraph, options: &SolveOptions, path: &Path) -> Result<()> {
+    let mut circuit = Conversion::new(egraph).circuit;
+    let mut simplify_options = options.simplify.clone();
+    simplify_options.allow_cycles = options.allow_cycles;
+    simplify(&mut circuit, &simplify_options)
+        .context("simplification proves that there is no solution; no graph to write")?;
+    let graph = UndirectedGraph::from_circuit(&circuit)?;
+    let file = std::fs::File::create(path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    pace::write_gr(&graph, std::io::BufWriter::new(file))?;
     Ok(())
+}
+
+fn run(args: Args) -> Result<Status> {
+    let name = args.input.display().to_string();
+    let egraph =
+        EGraph::from_path(&args.input).with_context(|| format!("failed to load {name}"))?;
+    if let Some(path) = &args.write_gr {
+        write_graph(&egraph, &args.options, path)?;
+    }
+    let start = Instant::now();
+    let solution: Solution = solve(&egraph, &args.options)?;
+    let micros = start.elapsed().as_micros();
+    let status = solution.status;
+
+    let (extraction, fallback): (Option<&Extraction>, bool) = match &solution.extraction {
+        Some(e) => (Some(e), false),
+        None => (solution.greedy.as_ref(), solution.greedy.is_some()),
+    };
+    let finite = |x: f64| Some(x).filter(|x| x.is_finite());
+    let tree = extraction.and_then(|e| finite(e.tree_cost(&egraph)));
+    let dag = extraction.map(|e| e.dag_cost(&egraph));
+    if let Some(path) = &args.out {
+        let choices = extraction.map(|e| {
+            e.restrict_to_reachable(&egraph)
+                .iter()
+                .map(|(c, n)| (egraph.class_id(c), egraph.node_id(n)))
+                .collect()
+        });
+        let result = GymResult {
+            name: name.clone(),
+            extractor: if args.options.allow_cycles {
+                "egraph-tw-extraction-allow-cycles"
+            } else {
+                "egraph-tw-extraction"
+            },
+            tree,
+            dag,
+            micros,
+            status,
+            fallback,
+            choices,
+        };
+        write_json(path, &result)?;
+    }
+    if let Some(path) = &args.stats {
+        let file = StatsFile {
+            name: name.clone(),
+            version: env!("CARGO_PKG_VERSION"),
+            stats: &solution.stats,
+        };
+        write_json(path, &file)?;
+    }
+    if !args.quiet {
+        let width = solution
+            .stats
+            .decomposition
+            .as_ref()
+            .map_or("-".to_owned(), |d| d.width.to_string());
+        let cost = match (dag, fallback) {
+            (Some(c), false) => format!("dag cost {c}"),
+            (Some(c), true) => format!("greedy fallback dag cost {c}"),
+            (None, _) => "no extraction".to_owned(),
+        };
+        println!(
+            "{name}: {status}, {cost}, width {width}, {:.3} s",
+            micros as f64 / 1e6
+        );
+    }
+    Ok(status)
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(Some(args)) => args,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(args) {
+        Ok(status) => ExitCode::from(exit_code(status)),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
 }
