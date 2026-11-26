@@ -55,8 +55,9 @@
 //!   run can improve it: the DP runs on it without a work limit, and goatd never runs;
 //! - otherwise the quick decomposition is the first step of the schedule: the DP gets the
 //!   allowance worth the first goatd budget (10,000 candidates by default, about a
-//!   millisecond), and if it needs more, goatd takes over as above, keeping the quick
-//!   decomposition if goatd is not narrower.
+//!   millisecond), and if it needs more, goatd takes over as above. goatd's decomposition
+//!   replaces the quick one unless it is wider: at equal width, goatd's are usually cheaper
+//!   for the DP (on several flexc circuits, a third fewer candidates).
 //!
 //! So the fast path accepts a decomposition either because its width is provably optimal or
 //! because the DP on it is cheap, measured rather than predicted from the width; when it does
@@ -514,13 +515,16 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     };
     let t = Instant::now();
     let lower_bound = schedule
-        .fast_path()
+        .at_fast_path()
         .then(|| decompose::lower_bound(&graph, fast_path_work(&graph)));
     times.decompose += secs(t);
     dstats.lower_bound = lower_bound;
     let mut best: Option<TreeDecomposition> = None;
+    // Whether `best` is the fast path's decomposition.
+    let mut best_is_quick = false;
     let final_attempt = loop {
         let t = Instant::now();
+        let quick = schedule.at_fast_path();
         let found = schedule.decompose(&graph)?;
         times.decompose += secs(t);
         if let Some((td, backend)) = found {
@@ -530,8 +534,15 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
                 width: td.width(),
                 seconds: secs(t),
             });
-            if best.as_ref().is_none_or(|b| td.width() < b.width()) {
+            // The narrower decomposition wins. On a tie, a goatd decomposition replaces the
+            // fast path's (goatd's are usually cheaper for the DP at equal width), but not an
+            // earlier goatd one.
+            let better = best.as_ref().is_none_or(|b| {
+                td.width() < b.width() || (best_is_quick && td.width() == b.width())
+            });
+            if better {
                 best = Some(td);
+                best_is_quick = quick;
             }
         }
         let Some(td) = best.as_ref() else {
@@ -937,8 +948,9 @@ impl Schedule {
         }
     }
 
-    /// Whether the schedule starts with the fast path (and so uses a lower bound).
-    fn fast_path(&self) -> bool {
+    /// Whether the current step is the fast path (so, before the first step, whether the
+    /// schedule starts with it and uses a lower bound).
+    fn at_fast_path(&self) -> bool {
         matches!(
             self,
             Schedule::Goatd {
