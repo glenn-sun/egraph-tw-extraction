@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use egraph_tw_extraction::decompose::pace;
+use egraph_tw_extraction::decompose::{EliminationHeuristic, pace};
 use egraph_tw_extraction::memory::{self, CountingAllocator};
 use egraph_tw_extraction::simplify::simplify;
 use egraph_tw_extraction::{
@@ -40,10 +40,14 @@ OPTIONS:
     --stats <FILE>          Write statistics as JSON: circuit sizes before and after
                             simplification, per-rule removals, SCCs, decomposition width,
                             bags and joins, DP states, time per stage, status
-    --decomposer <D>        goatd (default), arboretum, or pace:<FILE.td> (a PACE tree
-                            decomposition of the simplified circuit's graph; see --write-gr)
+    --decomposer <D>        goatd (default), arboretum, min-fill, min-degree, or
+                            pace:<FILE.td> (a PACE tree decomposition of the simplified
+                            circuit's graph; see --write-gr)
     --goatd-budget <S>      Run goatd once with a work budget of S seconds instead of the
-                            adaptive policy (1 ms, escalating up to 1 s for wide graphs)
+                            adaptive policy (a quick min-fill decomposition first, then
+                            goatd from 1 ms, escalating up to 1 s for wide graphs)
+    --no-fast-path          With goatd's adaptive policy, skip the quick min-fill
+                            decomposition and lower bound and start with goatd
     --no-simplify           Skip the simplification rules
     --rules <LIST>          Apply only these simplification rules: comma-separated names or
                             numbers 1-7 (remove-unreachable, contract-indegree-one,
@@ -62,8 +66,9 @@ OPTIONS:
                             external tree decomposition solver), then solve as usual
     --decompose-only        Stop after the tree decomposition: no DP and no --out file.
                             --stats then gets the circuit sizes, SCCs and decomposition;
-                            with goatd's adaptive policy every budget (1 ms to 1 s) runs
-                            and the narrowest decomposition is reported
+                            with goatd's adaptive policy every budget (1 ms to 1 s) runs,
+                            without the fast path, and the narrowest decomposition is
+                            reported
     -q, --quiet             Do not print the summary line
     -h, --help              Print this help
     -V, --version           Print the version
@@ -119,6 +124,7 @@ fn parse_args() -> Result<Option<Args>> {
     let write_gr = args.opt_value_from_os_str("--write-gr", parse_path)?;
     let decomposer: Option<String> = args.opt_value_from_str("--decomposer")?;
     let goatd_budget: Option<String> = args.opt_value_from_str("--goatd-budget")?;
+    let no_fast_path = args.contains("--no-fast-path");
     let no_simplify = args.contains("--no-simplify");
     let rules: Option<String> = args.opt_value_from_str("--rules")?;
     let allow_cycles = args.contains("--allow-cycles");
@@ -150,15 +156,23 @@ fn parse_args() -> Result<Option<Args>> {
         }
         policy = GoatdPolicy::fixed(budget);
     }
+    if no_fast_path {
+        policy.fast_path = false;
+    }
     let decomposer = match decomposer.as_deref() {
         None | Some("goatd") => DecomposerChoice::Goatd(policy),
-        Some(other) if goatd_budget.is_some() => {
-            bail!("--goatd-budget only applies to goatd, not {other:?}")
+        Some(other) if goatd_budget.is_some() || no_fast_path => {
+            bail!("--goatd-budget and --no-fast-path only apply to goatd, not {other:?}")
         }
         Some("arboretum") => DecomposerChoice::Arboretum,
+        Some("min-fill") => DecomposerChoice::Elimination(EliminationHeuristic::MinFill),
+        Some("min-degree") => DecomposerChoice::Elimination(EliminationHeuristic::MinDegree),
         Some(d) => match d.strip_prefix("pace:") {
             Some(path) if !path.is_empty() => DecomposerChoice::Pace(path.into()),
-            _ => bail!("unknown decomposer {d:?} (expected goatd, arboretum or pace:<file.td>)"),
+            _ => bail!(
+                "unknown decomposer {d:?} (expected goatd, arboretum, min-fill, min-degree or \
+                 pace:<file.td>)"
+            ),
         },
     };
     let reachability = match reach.as_deref() {

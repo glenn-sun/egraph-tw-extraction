@@ -3,13 +3,17 @@
 //! The dynamic program runs over a tree decomposition of the circuit's *underlying undirected
 //! simple graph*: directions, self-loops and parallel edges are dropped, and the root gate is
 //! included like any other vertex. [`UndirectedGraph::from_circuit`] builds that graph, and a
-//! [`Decomposer`] turns it into a [`TreeDecomposition`]. Three backends are provided:
+//! [`Decomposer`] turns it into a [`TreeDecomposition`]. Four backends are provided:
 //!
 //! - [`Goatd`] (the default): the portfolio of the `goatd` crate, which combines greedy
 //!   elimination orders, nested dissection and the FlowCutter solver of the PACE 2017
 //!   challenge. Deterministic by default (see [`GoatdBudget`]).
 //! - [`Arboretum`]: the heuristic mode of the `arboretum-td` crate (PACE 2017 winner's
 //!   framework), deterministic.
+//! - [`Elimination`]: a greedy elimination order (min-fill or min-degree), computed in-house.
+//!   Much weaker than the two above on wide graphs, but it costs microseconds on small ones;
+//!   the solver tries it first (see [the solver](mod@crate::solve)). [`lower_bound`] gives a treewidth lower
+//!   bound to compare against.
 //! - [`PaceTd`]: reads a decomposition in the PACE `.td` format from a file, so any external
 //!   solver can be used. [`pace`] also writes graphs (`.gr`) and decompositions (`.td`) for
 //!   that purpose.
@@ -24,6 +28,7 @@
 //! [`NiceTreeDecomposition`](crate::nice::NiceTreeDecomposition).
 
 mod arboretum;
+pub mod elimination;
 mod goatd;
 pub mod pace;
 
@@ -33,6 +38,7 @@ use crate::circuit::Circuit;
 use crate::error::Result;
 
 pub use self::arboretum::Arboretum;
+pub use self::elimination::{Elimination, EliminationHeuristic, degeneracy, lower_bound};
 pub use self::goatd::{Goatd, GoatdBudget};
 pub use self::pace::PaceTd;
 

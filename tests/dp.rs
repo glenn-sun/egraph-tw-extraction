@@ -2,7 +2,9 @@
 //!
 //! - On random e-graphs: [`solve`] gives the optimum of the exhaustive extraction search, with
 //!   and without simplification, with each simplification rule alone, with and without
-//!   pruning, with goatd, arboretum and random (deliberately non-minimal) tree decompositions;
+//!   pruning, with the default policy (whose fast path is a min-fill decomposition), goatd
+//!   alone, arboretum, min-fill, min-degree and random (deliberately non-minimal) tree
+//!   decompositions;
 //!   and the same with cycles allowed against the cyclic-allowed search. Every extraction passes
 //!   its check and its DAG cost equals the DP's optimum (the pipeline checks both and fails
 //!   with an internal error otherwise). Allowing cycles never costs more, and costs the same on
@@ -19,7 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use egraph_tw_extraction::brute_force::{solve_egraph, solve_egraph_allow_cycles};
-use egraph_tw_extraction::decompose::{Decomposer, TreeDecomposition, UndirectedGraph};
+use egraph_tw_extraction::decompose::{
+    Decomposer, EliminationHeuristic, TreeDecomposition, UndirectedGraph,
+};
 use egraph_tw_extraction::dp::{self, DpOptions, DpOutcome, Limit};
 use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
 use egraph_tw_extraction::simplify::simplify;
@@ -298,8 +302,20 @@ fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
                 }
             }
             // The real backends, with and without simplification. goatd's smallest budget
-            // still costs a few milliseconds, so it runs on a subset of the seeds.
-            let mut backends = vec![("arboretum", DecomposerChoice::Arboretum)];
+            // still costs a few milliseconds, so goatd alone runs on a subset of the seeds;
+            // the default policy usually stops after its fast path.
+            let mut backends = vec![
+                ("arboretum", DecomposerChoice::Arboretum),
+                ("default", DecomposerChoice::default()),
+                (
+                    "min-fill",
+                    DecomposerChoice::Elimination(EliminationHeuristic::MinFill),
+                ),
+                (
+                    "min-degree",
+                    DecomposerChoice::Elimination(EliminationHeuristic::MinDegree),
+                ),
+            ];
             if seed % 8 == 0 {
                 backends.push((
                     "goatd",
@@ -604,6 +620,17 @@ fn fixtures_are_solved_consistently() {
             (SimplifyOptions::all(), DecomposerChoice::default()),
             (SimplifyOptions::none(), DecomposerChoice::default()),
             (SimplifyOptions::all(), DecomposerChoice::Arboretum),
+            (
+                SimplifyOptions::all(),
+                DecomposerChoice::Goatd(GoatdPolicy {
+                    fast_path: false,
+                    ..GoatdPolicy::default()
+                }),
+            ),
+            (
+                SimplifyOptions::all(),
+                DecomposerChoice::Elimination(EliminationHeuristic::MinDegree),
+            ),
             (SimplifyOptions::all(), random_choice(1)),
         ] {
             let options = SolveOptions {
@@ -826,6 +853,7 @@ fn goatd_policy_escalates_when_the_dp_runs_out_of_work() {
         let policy = GoatdPolicy {
             max: Duration::from_millis(100),
             dp_candidates_per_ms: 1,
+            fast_path: false,
             ..GoatdPolicy::default()
         };
         let options = SolveOptions {
@@ -854,4 +882,48 @@ fn goatd_policy_escalates_when_the_dp_runs_out_of_work() {
         escalated += usize::from(attempts.len() == 3);
     }
     assert!(escalated > 0);
+}
+
+#[test]
+fn fast_path_is_taken_or_handed_to_goatd() {
+    let mut accepted = 0;
+    for path in fixture_paths() {
+        let eg = EGraph::from_path(&path).unwrap();
+        let ctx = path.display().to_string();
+        let sol = solve(&eg, &SolveOptions::default()).unwrap();
+        let without = SolveOptions {
+            decomposer: DecomposerChoice::Goatd(GoatdPolicy {
+                fast_path: false,
+                ..GoatdPolicy::default()
+            }),
+            ..SolveOptions::default()
+        };
+        let reference = solve(&eg, &without).unwrap();
+        assert_eq!(sol.status, Status::Optimal, "{ctx}");
+        assert_eq!(sol.dag_cost, reference.dag_cost, "{ctx}");
+        assert_eq!(
+            reference.stats.decomposition.as_ref().unwrap().lower_bound,
+            None
+        );
+        let d = sol.stats.decomposition.as_ref().unwrap();
+        let lb = d.lower_bound.expect("the fast path computes a lower bound");
+        assert!(d.runs.iter().all(|r| r.width >= lb), "{ctx}: {d:?}");
+        let first = &d.runs[0];
+        assert!(["min-fill", "min-degree"].contains(&first.backend), "{ctx}");
+        assert_eq!(first.budget, None, "{ctx}");
+        let attempts = &sol.stats.dp_attempts;
+        if first.width == lb {
+            // Optimal width: no goatd run and no work limit.
+            assert_eq!(d.runs.len(), 1, "{ctx}");
+            assert_eq!(attempts.len(), 1, "{ctx}");
+            assert_eq!(attempts[0].max_candidates, None, "{ctx}");
+            accepted += 1;
+        } else if attempts.len() > 1 {
+            // The DP needed more than the first goatd budget's allowance.
+            assert_eq!(attempts[0].max_candidates, Some(10_000), "{ctx}");
+            assert_eq!(attempts[0].result, "work-limit", "{ctx}");
+            assert_eq!(d.runs[1].backend, "goatd", "{ctx}");
+        }
+    }
+    assert!(accepted > 0);
 }

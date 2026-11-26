@@ -1,12 +1,14 @@
 //! Randomized checks of the tree decomposition backends, the nice tree decomposition and the
 //! bit-position colouring, on structured graphs, random sparse graphs and the graphs of random
-//! circuits.
+//! circuits; and of the treewidth lower bound against the exact treewidth of small graphs.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use egraph_tw_extraction::decompose::pace::{read_gr, read_td, write_gr, write_td};
-use egraph_tw_extraction::decompose::{Arboretum, Goatd, GoatdBudget, PaceTd};
+use egraph_tw_extraction::decompose::{
+    Arboretum, Elimination, Goatd, GoatdBudget, PaceTd, degeneracy, lower_bound,
+};
 use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
 use egraph_tw_extraction::nice::MAX_WIDTH;
 use egraph_tw_extraction::{
@@ -158,6 +160,8 @@ fn backends() -> Vec<Box<dyn Decomposer>> {
             Duration::from_millis(20),
         ))),
         Box::new(Arboretum::default()),
+        Box::new(Elimination::min_fill()),
+        Box::new(Elimination::min_degree()),
     ]
 }
 
@@ -298,4 +302,89 @@ fn deep_decompositions_do_not_overflow() {
     nice.validate(&g).unwrap();
     assert_eq!(nice.width(), 1);
     nice.bit_colouring().unwrap().validate(&nice).unwrap();
+}
+
+/// The exact treewidth of a graph with at most 16 vertices, by dynamic programming over vertex
+/// sets (Bodlaender, Fomin, Koster, Kratsch and Thilikos): `tw(S)`, the best width of an
+/// elimination order that eliminates the set `S` first, is the minimum over `v` in `S` of
+/// `max(tw(S - v), |Q(S - v, v)|)`, where `Q(S, v)` is the set of vertices outside `S + v`
+/// reachable from `v` through `S`.
+fn exact_treewidth(g: &UndirectedGraph) -> usize {
+    let n = g.num_vertices();
+    assert!(n <= 16);
+    if n == 0 {
+        return 0;
+    }
+    let q = |set: u32, v: u32| -> usize {
+        let mut seen = 1u32 << v;
+        let mut stack = vec![v];
+        let mut outside = 0;
+        while let Some(x) = stack.pop() {
+            for &y in g.neighbours(x) {
+                if seen & (1 << y) == 0 {
+                    seen |= 1 << y;
+                    if set & (1 << y) != 0 {
+                        stack.push(y);
+                    } else {
+                        outside += 1;
+                    }
+                }
+            }
+        }
+        outside
+    };
+    let full = (1u32 << n) - 1;
+    let mut tw = vec![usize::MAX; 1 << n];
+    tw[0] = 0;
+    for set in 1..=full {
+        let mut best = usize::MAX;
+        for v in 0..n as u32 {
+            if set & (1 << v) != 0 {
+                let rest = set & !(1 << v);
+                best = best.min(tw[rest as usize].max(q(rest, v)));
+            }
+        }
+        tw[set as usize] = best;
+    }
+    tw[full as usize]
+}
+
+#[test]
+fn lower_bound_and_heuristics_bracket_the_treewidth() {
+    let mut rng = ChaCha8Rng::seed_from_u64(11);
+    let mut met = 0;
+    for i in 0..400 {
+        let n = rng.random_range(1..=11);
+        let m = rng.random_range(0..=n * (n - 1) / 2);
+        let g = graph(n, random_sparse(&mut rng, n, m));
+        let tw = exact_treewidth(&g);
+        let lb = lower_bound(&g, u64::MAX);
+        let ctx = format!("graph {i}: {:?}", g.edges().collect::<Vec<_>>());
+        assert!(degeneracy(&g) <= lb, "{ctx}");
+        assert!(lb <= tw, "lower bound {lb} > treewidth {tw}: {ctx}");
+        // A capped lower bound is still a lower bound.
+        assert!(lower_bound(&g, 5) <= lb, "{ctx}");
+        for e in [Elimination::min_fill(), Elimination::min_degree()] {
+            let td = e.decompose(&g).unwrap();
+            td.validate(&g).unwrap();
+            assert!(td.width() >= tw, "{ctx}");
+        }
+        met += usize::from(lb == tw);
+    }
+    // The bound is tight on most small random graphs.
+    assert!(met > 200, "{met}");
+    for case in cases() {
+        let lb = lower_bound(&case.graph, u64::MAX);
+        if let Some(w) = case.known_width {
+            assert!(lb <= w, "{}", case.name);
+        }
+        for backend in backends() {
+            assert!(
+                backend.decompose(&case.graph).unwrap().width() >= lb,
+                "{} on {}",
+                backend.name(),
+                case.name
+            );
+        }
+    }
 }

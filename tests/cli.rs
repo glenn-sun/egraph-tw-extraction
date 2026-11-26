@@ -120,6 +120,9 @@ fn options_are_accepted() {
         vec!["--rules", "1,2,contract-same-gate"],
         vec!["--decomposer", "arboretum"],
         vec!["--decomposer", "goatd", "--goatd-budget", "0.002"],
+        vec!["--no-fast-path"],
+        vec!["--decomposer", "min-fill"],
+        vec!["--decomposer", "min-degree"],
         vec!["--no-prune", "--timeout", "100", "--memory-limit", "1000"],
         vec!["--memory-limit", "0"],
         vec!["--reach", "all"],
@@ -253,6 +256,12 @@ fn exit_codes() {
     assert_eq!(run(&[]).status.code(), Some(2));
     assert_eq!(run(&[fuzz, "--bogus"]).status.code(), Some(2));
     assert_eq!(run(&[fuzz, "--decomposer", "magic"]).status.code(), Some(2));
+    assert_eq!(
+        run(&[fuzz, "--decomposer", "arboretum", "--no-fast-path"])
+            .status
+            .code(),
+        Some(2)
+    );
     assert_eq!(run(&[fuzz, "--rules", "9"]).status.code(), Some(2));
     assert_eq!(run(&[fuzz, "--reach", "some"]).status.code(), Some(2));
     assert_eq!(
