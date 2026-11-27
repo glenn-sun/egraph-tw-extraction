@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use egraph_tw_extraction::extract::extraction_from_nodes;
 use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
-use egraph_tw_extraction::greedy::{DeadlineReached, greedy_dag, greedy_dag_until};
+use egraph_tw_extraction::greedy::{Limit, greedy_dag, greedy_dag_until};
 use egraph_tw_extraction::{
     Decomposer, DecomposerChoice, EGraph, EGraphBuilder, Extraction, GreedyStatus, NodeIdx,
     SimplifyOptions, SolveOptions, Status, TreeDecomposition, UndirectedGraph, solve,
@@ -138,6 +138,35 @@ fn chain(len: usize, seed: u64, leaf_cost: impl Fn(usize) -> f64) -> EGraph {
     b.build().unwrap()
 }
 
+/// Like [`chain`], but the non-leaf e-node of e-class `i > 1` has e-classes `i - 1` and `i - 2`
+/// as children, so every improvement is a union of two large overlapping sets.
+fn ladder(len: usize, seed: u64) -> EGraph {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.shuffle(&mut ChaCha8Rng::seed_from_u64(seed));
+    let mut b = EGraphBuilder::new();
+    for i in order {
+        let class = format!("class{i}");
+        b.add_node(
+            format!("leaf{i}"),
+            format!("leaf{i}"),
+            &class,
+            100.0 * i as f64,
+            Vec::<String>::new(),
+        );
+        if i > 1 {
+            b.add_node(
+                format!("pair{i}"),
+                format!("pair{i}"),
+                &class,
+                10.0,
+                [format!("leaf{}", i - 1), format!("leaf{}", i - 2)],
+            );
+        }
+    }
+    b.add_root(format!("class{}", len - 1));
+    b.build().unwrap()
+}
+
 fn assert_same(eg: &EGraph, ctx: &str) {
     let expected = reference_greedy(eg);
     let actual = greedy_dag(eg);
@@ -188,6 +217,9 @@ fn matches_reference_on_random_egraphs() {
             &format!("large, seed {seed}, fractional costs"),
         );
     }
+    for (seed, len) in [(0, 200), (1, 400)] {
+        assert_same(&ladder(len, seed), &format!("ladder {seed}"));
+    }
     for (seed, len) in [(0, 300), (1, 600)] {
         assert_same(
             &chain(len, seed, |i| 100.0 * i as f64),
@@ -207,7 +239,7 @@ fn long_chain_is_fast() {
     let len = 4000;
     let eg = chain(len, 1, |i| 100.0 * i as f64);
     let start = Instant::now();
-    let ex = greedy_dag_until(&eg, Some(start + Duration::from_secs(20)))
+    let ex = greedy_dag_until(&eg, Some(start + Duration::from_secs(20)), None)
         .expect("greedy finishes in seconds")
         .unwrap();
     ex.check(&eg).unwrap();
@@ -220,16 +252,29 @@ fn deadline_stops_greedy() {
     // Non-integer costs take the copying path, which is slow on long chains.
     let eg = chain(4000, 1, |i| 100.0 * i as f64 + 0.5);
     let start = Instant::now();
-    let result = greedy_dag_until(&eg, Some(start + Duration::from_millis(50)));
-    assert_eq!(result, Err(DeadlineReached));
+    let result = greedy_dag_until(&eg, Some(start + Duration::from_millis(50)), None);
+    assert_eq!(result, Err(Limit::Deadline));
     assert!(
         start.elapsed() < Duration::from_secs(2),
         "{:?}",
         start.elapsed()
     );
+    // Expensive unions: the overshoot stays small.
+    let eg = ladder(4000, 1);
+    for millis in [20, 100] {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(millis);
+        let result = greedy_dag_until(&eg, Some(deadline), None);
+        let overshoot = Instant::now().saturating_duration_since(deadline);
+        assert_eq!(result, Err(Limit::Deadline));
+        assert!(
+            overshoot < Duration::from_millis(20),
+            "{overshoot:?} after {millis} ms"
+        );
+    }
     // A small e-graph finishes before the first check, even after its deadline.
     let eg = chain(10, 1, |i| 100.0 * i as f64);
-    assert!(greedy_dag_until(&eg, Some(start)).unwrap().is_some());
+    assert!(greedy_dag_until(&eg, Some(start), None).unwrap().is_some());
 }
 
 fn load_fixture(name: &str) -> EGraph {

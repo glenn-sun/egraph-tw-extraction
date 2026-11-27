@@ -18,7 +18,7 @@ use crate::dp::{
 use crate::egraph::{EGraph, Extraction};
 use crate::error::{Error, Result};
 use crate::extract::{extraction_from_nodes, extraction_from_nodes_allow_cycles};
-use crate::greedy::greedy_dag_until;
+use crate::greedy::{self, greedy_dag_until};
 use crate::nice::{MAX_WIDTH, NiceTreeDecomposition};
 use crate::scc::{SccStats, Sccs};
 use crate::simplify::{SimplifyOptions, SimplifyStats, simplify};
@@ -77,6 +77,9 @@ pub enum GreedyStatus {
     /// Greedy stopped at its deadline.
     #[serde(rename = "deadline")]
     Deadline,
+    /// Greedy stopped at the memory limit.
+    #[serde(rename = "memory")]
+    Memory,
 }
 
 /// Before the DP, greedy may use 1 / `GREEDY_SHARE` of the time limit.
@@ -171,7 +174,7 @@ pub struct SolveOptions {
     pub prune: bool,
     /// Overall wall-clock limit.
     pub timeout: Option<Duration>,
-    /// Memory limit of the DP in bytes; `None` for no limit.
+    /// Memory limit of the DP and of greedy extraction in bytes; `None` for no limit.
     pub memory_limit: Option<usize>,
 }
 
@@ -267,8 +270,10 @@ pub struct DecompositionStats {
 /// Wall-clock time per stage, in seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct StageTimes {
-    /// Greedy extraction (the pruning bound or the fallback).
+    /// Greedy extraction for the pruning bound.
     pub greedy: f64,
+    /// Greedy extraction run afterwards for the fallback.
+    pub fallback: f64,
     /// E-graph to circuit.
     pub convert: f64,
     /// Simplification.
@@ -357,15 +362,21 @@ impl Greedy {
         extraction: None,
     };
 
-    /// Runs greedy extraction until `deadline`, adding its time to `times`.
-    fn run(egraph: &EGraph, deadline: Option<Instant>, times: &mut StageTimes) -> Self {
+    /// Runs greedy extraction within `deadline` and `memory_limit`, adding its time to `time`.
+    fn run(
+        egraph: &EGraph,
+        deadline: Option<Instant>,
+        memory_limit: Option<usize>,
+        time: &mut f64,
+    ) -> Self {
         let t = Instant::now();
-        let (status, extraction) = match greedy_dag_until(egraph, deadline) {
+        let (status, extraction) = match greedy_dag_until(egraph, deadline, memory_limit) {
             Ok(Some(e)) => (GreedyStatus::Found, Some(e)),
             Ok(None) => (GreedyStatus::NoExtraction, None),
-            Err(_) => (GreedyStatus::Deadline, None),
+            Err(greedy::Limit::Deadline) => (GreedyStatus::Deadline, None),
+            Err(greedy::Limit::Memory) => (GreedyStatus::Memory, None),
         };
-        times.greedy += secs(t);
+        *time += secs(t);
         Self { status, extraction }
     }
 
@@ -403,14 +414,14 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
                   mut greedy: Greedy,
                   extraction: Option<Extraction>| {
         // Without an optimum, the greedy extraction is the fallback: run greedy if it has not
-        // run or did not finish, until the deadline. (An infeasible e-graph has nothing to
-        // fall back on.)
+        // run or stopped at its deadline, until the overall deadline. (An infeasible e-graph
+        // has nothing to fall back on, and a run that hit the memory limit would hit it again.)
         let fallback = matches!(
             status,
             Status::Timeout | Status::WidthTooLarge | Status::OutOfMemory
         );
         if fallback && matches!(greedy.status, GreedyStatus::NotRun | GreedyStatus::Deadline) {
-            greedy = Greedy::run(egraph, deadline, &mut times);
+            greedy = Greedy::run(egraph, deadline, options.memory_limit, &mut times.fallback);
         }
         stats.greedy = greedy.status;
         stats.greedy_cost = greedy.extraction.as_ref().map(|g| g.dag_cost(egraph));
@@ -432,7 +443,12 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     // 1. Greedy upper bound, within its share of the time limit.
     let greedy = if options.prune {
         let greedy_deadline = options.timeout.map(|t| start + t / GREEDY_SHARE);
-        Greedy::run(egraph, greedy_deadline, &mut times)
+        Greedy::run(
+            egraph,
+            greedy_deadline,
+            options.memory_limit,
+            &mut times.greedy,
+        )
     } else {
         Greedy::NOT_RUN
     };
