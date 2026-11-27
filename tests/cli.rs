@@ -390,6 +390,81 @@ fn exit_codes() {
     assert!(r["tree"].is_null());
 }
 
+/// Writes extraction-gym's `constructed` chain with non-integer costs, on which greedy is slow:
+/// e-class `i` holds a leaf of cost `100 i + 0.5` and, for `i > 0`, an e-node of cost 10 over
+/// e-class `i - 1`, in a shuffled order.
+fn write_chain(path: &Path, len: usize) {
+    use rand::SeedableRng;
+    use rand::seq::SliceRandom;
+    let mut order: Vec<usize> = (0..len).collect();
+    order.shuffle(&mut rand_chacha::ChaCha8Rng::seed_from_u64(1));
+    let mut nodes = serde_json::Map::new();
+    for i in order {
+        let leaf = serde_json::json!({
+            "op": format!("consti{i}"), "children": [], "eclass": format!("class{i}"),
+            "cost": 100.0 * i as f64 + 0.5,
+        });
+        nodes.insert(format!("node1_{i}"), leaf);
+        if i > 0 {
+            let link = serde_json::json!({
+                "op": format!("nonconsti{i}"), "children": [format!("node1_{}", i - 1)],
+                "eclass": format!("class{i}"), "cost": 10.0,
+            });
+            nodes.insert(format!("node2_{i}"), link);
+        }
+    }
+    let json = serde_json::json!({"nodes": nodes, "root_eclasses": [format!("class{}", len - 1)]});
+    std::fs::write(path, json.to_string()).unwrap();
+}
+
+#[test]
+fn timeout_bounds_greedy() {
+    let input = scratch("chain.json");
+    write_chain(&input, 4000);
+    let out = scratch("chain.out.json");
+    let stats = scratch("chain.stats.json");
+    let start = std::time::Instant::now();
+    let o = run(&[
+        input.to_str().unwrap(),
+        "--timeout",
+        "1",
+        "--out",
+        out.to_str().unwrap(),
+        "--stats",
+        stats.to_str().unwrap(),
+    ]);
+    let elapsed = start.elapsed();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(elapsed.as_secs_f64() < 10.0, "{elapsed:?}");
+    // Greedy gave up; the DP, unpruned, found the optimum.
+    let r = read_json(&out);
+    assert_eq!(
+        (r["status"].as_str(), r["fallback"].as_bool()),
+        (Some("optimal"), Some(false))
+    );
+    assert_close(r["dag"].as_f64().unwrap(), 0.5 + 10.0 * 3999.0);
+    let s = read_json(&stats);
+    assert_eq!(s["greedy"], "deadline");
+    assert!(s["greedy_cost"].is_null() && s["pruning_bound"].is_null());
+    assert!(s["times"]["greedy"].as_f64().unwrap() < 0.5);
+    // Without pruning, greedy does not run at all.
+    let o = run(&[
+        input.to_str().unwrap(),
+        "--no-prune",
+        "--timeout",
+        "1",
+        "--stats",
+        stats.to_str().unwrap(),
+        "-q",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let s = read_json(&stats);
+    assert_eq!(
+        (s["status"].as_str(), s["greedy"].as_str()),
+        (Some("optimal"), Some("not-run"))
+    );
+}
+
 #[test]
 fn decompose_only_reports_sizes_and_widths() {
     let input = fixture("fuzz_10");

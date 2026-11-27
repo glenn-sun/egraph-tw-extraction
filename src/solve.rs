@@ -18,7 +18,7 @@ use crate::dp::{
 use crate::egraph::{EGraph, Extraction};
 use crate::error::{Error, Result};
 use crate::extract::{extraction_from_nodes, extraction_from_nodes_allow_cycles};
-use crate::greedy::greedy_dag;
+use crate::greedy::greedy_dag_until;
 use crate::nice::{MAX_WIDTH, NiceTreeDecomposition};
 use crate::scc::{SccStats, Sccs};
 use crate::simplify::{SimplifyOptions, SimplifyStats, simplify};
@@ -61,6 +61,27 @@ impl fmt::Display for Status {
         f.write_str(self.as_str())
     }
 }
+
+/// How the greedy extraction of a [`solve`] run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum GreedyStatus {
+    /// Greedy did not run: pruning was off and no fallback was needed.
+    #[serde(rename = "not-run")]
+    NotRun,
+    /// Greedy found an acyclic extraction.
+    #[serde(rename = "found")]
+    Found,
+    /// Greedy finished and found no acyclic extraction.
+    #[serde(rename = "no-extraction")]
+    NoExtraction,
+    /// Greedy stopped at its deadline.
+    #[serde(rename = "deadline")]
+    Deadline,
+}
+
+/// Before the DP, greedy may use 1 / `GREEDY_SHARE` of the time limit.
+// Greedy usually takes milliseconds, and its bound only speeds up the DP, which needs the time.
+const GREEDY_SHARE: u32 = 10;
 
 /// The adaptive goatd budget policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +167,7 @@ pub struct SolveOptions {
     pub allow_cycles: bool,
     /// How the DP ensures acyclicity.
     pub reachability: Reachability,
-    /// Prune the DP with the greedy extraction's cost.
+    /// Prune the DP with the greedy extraction's cost (otherwise greedy runs only as a fallback).
     pub prune: bool,
     /// Overall wall-clock limit.
     pub timeout: Option<Duration>,
@@ -246,7 +267,7 @@ pub struct DecompositionStats {
 /// Wall-clock time per stage, in seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct StageTimes {
-    /// Greedy extraction (the pruning bound).
+    /// Greedy extraction (the pruning bound or the fallback).
     pub greedy: f64,
     /// E-graph to circuit.
     pub convert: f64,
@@ -281,7 +302,9 @@ pub struct SolveStats {
     pub prune: bool,
     /// The input size.
     pub egraph: EGraphStats,
-    /// The DAG cost of the greedy extraction, if one exists.
+    /// How greedy extraction ended.
+    pub greedy: GreedyStatus,
+    /// The DAG cost of the greedy extraction, if greedy found one.
     pub greedy_cost: Option<f64>,
     /// The pruning bound given to the DP, if pruning was on and greedy found an extraction.
     pub pruning_bound: Option<f64>,
@@ -312,7 +335,7 @@ pub struct Solution {
     pub dag_cost: Option<f64>,
     /// The tree cost of [`extraction`](Self::extraction) (infinite if it is cyclic).
     pub tree_cost: Option<f64>,
-    /// The greedy DAG extraction computed as the upper bound, if an acyclic extraction exists.
+    /// The greedy DAG extraction (the pruning bound or the fallback), if greedy found one.
     pub greedy: Option<Extraction>,
     /// Statistics.
     pub stats: SolveStats,
@@ -320,6 +343,36 @@ pub struct Solution {
 
 fn secs(t: Instant) -> f64 {
     t.elapsed().as_secs_f64()
+}
+
+/// A greedy run: how it ended and its extraction.
+struct Greedy {
+    status: GreedyStatus,
+    extraction: Option<Extraction>,
+}
+
+impl Greedy {
+    const NOT_RUN: Greedy = Greedy {
+        status: GreedyStatus::NotRun,
+        extraction: None,
+    };
+
+    /// Runs greedy extraction until `deadline`, adding its time to `times`.
+    fn run(egraph: &EGraph, deadline: Option<Instant>, times: &mut StageTimes) -> Self {
+        let t = Instant::now();
+        let (status, extraction) = match greedy_dag_until(egraph, deadline) {
+            Ok(Some(e)) => (GreedyStatus::Found, Some(e)),
+            Ok(None) => (GreedyStatus::NoExtraction, None),
+            Err(_) => (GreedyStatus::Deadline, None),
+        };
+        times.greedy += secs(t);
+        Self { status, extraction }
+    }
+
+    /// Whether greedy finished and found no acyclic extraction.
+    fn found_none(&self) -> bool {
+        self.status == GreedyStatus::NoExtraction
+    }
 }
 
 /// Computes an optimal acyclic extraction of `egraph`.
@@ -333,6 +386,7 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
         reachability: options.reachability,
         prune: options.prune,
         egraph: EGraphStats::of(egraph),
+        greedy: GreedyStatus::NotRun,
         greedy_cost: None,
         pruning_bound: None,
         simplify: None,
@@ -346,8 +400,20 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     let finish = |status: Status,
                   mut stats: SolveStats,
                   mut times: StageTimes,
-                  greedy: Option<Extraction>,
+                  mut greedy: Greedy,
                   extraction: Option<Extraction>| {
+        // Without an optimum, the greedy extraction is the fallback: run greedy if it has not
+        // run or did not finish, until the deadline. (An infeasible e-graph has nothing to
+        // fall back on.)
+        let fallback = matches!(
+            status,
+            Status::Timeout | Status::WidthTooLarge | Status::OutOfMemory
+        );
+        if fallback && matches!(greedy.status, GreedyStatus::NotRun | GreedyStatus::Deadline) {
+            greedy = Greedy::run(egraph, deadline, &mut times);
+        }
+        stats.greedy = greedy.status;
+        stats.greedy_cost = greedy.extraction.as_ref().map(|g| g.dag_cost(egraph));
         times.total = secs(start);
         stats.status = status;
         stats.times = times;
@@ -358,18 +424,20 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
             extraction,
             dag_cost,
             tree_cost,
-            greedy,
+            greedy: greedy.extraction,
             stats,
         }
     };
 
-    // 1. Greedy upper bound.
-    let t = Instant::now();
-    let greedy = greedy_dag(egraph);
-    let greedy_cost = greedy.as_ref().map(|g| g.dag_cost(egraph));
-    times.greedy = secs(t);
-    stats.greedy_cost = greedy_cost;
-    let bound = greedy_cost.filter(|_| options.prune).map(pruning_bound);
+    // 1. Greedy upper bound, within its share of the time limit.
+    let greedy = if options.prune {
+        let greedy_deadline = options.timeout.map(|t| start + t / GREEDY_SHARE);
+        Greedy::run(egraph, greedy_deadline, &mut times)
+    } else {
+        Greedy::NOT_RUN
+    };
+    let greedy_cost = greedy.extraction.as_ref().map(|g| g.dag_cost(egraph));
+    let bound = greedy_cost.map(pruning_bound);
     stats.pruning_bound = bound;
 
     // 2. Convert.
@@ -587,18 +655,17 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
             "the extraction costs {dag_cost}, but the DP's optimum is {dp_cost}"
         )));
     }
-    match greedy_cost {
-        Some(g) if dag_cost > pruning_bound(g) => {
-            return Err(Error::Internal(format!(
-                "the optimum {dag_cost} is worse than the greedy cost {g}"
-            )));
-        }
-        None if !options.allow_cycles => {
-            return Err(Error::Internal(
-                "greedy found no acyclic extraction, but the DP did".into(),
-            ));
-        }
-        _ => {}
+    if let Some(g) = greedy_cost
+        && dag_cost > pruning_bound(g)
+    {
+        return Err(Error::Internal(format!(
+            "the optimum {dag_cost} is worse than the greedy cost {g}"
+        )));
+    }
+    if greedy.found_none() && !options.allow_cycles {
+        return Err(Error::Internal(
+            "greedy found no acyclic extraction, but the DP did".into(),
+        ));
     }
     times.check = secs(t);
     Ok(finish(
@@ -734,8 +801,8 @@ pub fn decompose_only(egraph: &EGraph, options: &SolveOptions) -> Result<Decompo
 /// In acyclic mode, greedy finds an extraction exactly when one exists, so an infeasible
 /// verdict with a greedy extraction is a bug. (With cycles allowed, greedy, which is acyclic,
 /// may fail while a cyclic extraction exists, but not the other way round.)
-fn consistent_infeasible(options: &SolveOptions, greedy: &Option<Extraction>) -> Result<()> {
-    if greedy.is_some() {
+fn consistent_infeasible(options: &SolveOptions, greedy: &Greedy) -> Result<()> {
+    if greedy.extraction.is_some() {
         let mode = if options.allow_cycles { "" } else { "acyclic " };
         return Err(Error::Internal(format!(
             "reported infeasible, but greedy found an {mode}extraction"

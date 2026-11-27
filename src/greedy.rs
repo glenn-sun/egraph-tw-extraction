@@ -1,6 +1,7 @@
 //! Greedy DAG extraction.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use crate::egraph::{EGraph, Extraction, NodeIdx};
 use crate::extract::extraction_from_nodes;
@@ -59,8 +60,8 @@ impl Lists {
         }
     }
 
-    /// Drops the links unreachable from `best`, renumbering the rest.
-    fn collect(&mut self, best: &mut [Option<CostSet>]) {
+    /// Drops the links unreachable from `best`, renumbering the rest. Returns the work done.
+    fn collect(&mut self, best: &mut [Option<CostSet>]) -> u64 {
         let len = self.links.len();
         // NIL marks an unreachable link, then the new index of a reachable one. Links point
         // backwards, so one backward sweep marks everything reachable from the heads.
@@ -92,11 +93,27 @@ impl Lists {
             set.head = index[set.head as usize];
         }
         self.threshold = Self::MIN_THRESHOLD.max(2 * kept);
+        len as u64
     }
 }
 
+/// The deadline passed before greedy extraction finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadlineReached;
+
+/// Work units (e-nodes visited) between two deadline checks.
+const CHECK_INTERVAL: u64 = 1 << 16;
+
 /// Greedy DAG extraction.
 pub fn greedy_dag(egraph: &EGraph) -> Option<Extraction> {
+    greedy_dag_until(egraph, None).expect("no deadline")
+}
+
+/// Greedy DAG extraction that gives up once `deadline` has passed.
+pub fn greedy_dag_until(
+    egraph: &EGraph,
+    deadline: Option<Instant>,
+) -> Result<Option<Extraction>, DeadlineReached> {
     // When every sum of e-node costs is exact, the total of `{n} ∪ S` (with `n` not in `S`)
     // is `cost(n) + total(S)` in any summation order, so a single-child e-node can prepend
     // itself to its child's list instead of copying it. Otherwise totals are summed over the
@@ -116,8 +133,17 @@ pub fn greedy_dag(egraph: &EGraph) -> Option<Extraction> {
     // Scratch space for set unions.
     let mut mark = vec![false; egraph.num_nodes()];
     let mut nodes: Vec<NodeIdx> = Vec::new();
+    let mut work: u64 = 0;
+    let mut next_check = CHECK_INTERVAL;
 
     'queue: while let Some(n) = queue.pop_front() {
+        if work >= next_check {
+            next_check = work + CHECK_INTERVAL;
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(DeadlineReached);
+            }
+        }
+        work += 1;
         queued[n.index()] = false;
         let node = egraph.node(n);
         let class = node.class();
@@ -170,6 +196,7 @@ pub fn greedy_dag(egraph: &EGraph) -> Option<Extraction> {
             for &m in &nodes {
                 mark[m.index()] = false;
             }
+            work += nodes.len() as u64;
             nodes.sort_unstable();
             let total: f64 = nodes.iter().map(|&m| egraph.node(m).cost()).sum();
             if total >= current {
@@ -183,9 +210,10 @@ pub fn greedy_dag(egraph: &EGraph) -> Option<Extraction> {
         };
         best[class.index()] = Some(set);
         if lists.links.len() >= lists.threshold {
-            lists.collect(&mut best);
+            work += lists.collect(&mut best);
         }
         let parents = egraph.class(class).parents();
+        work += parents.len() as u64;
         for &p in parents {
             if !queued[p.index()] {
                 queued[p.index()] = true;
@@ -196,14 +224,16 @@ pub fn greedy_dag(egraph: &EGraph) -> Option<Extraction> {
 
     let mut selected = Vec::new();
     for &r in egraph.roots() {
-        let set = best[r.index()]?;
+        let Some(set) = best[r.index()] else {
+            return Ok(None);
+        };
         lists.for_each(set.head, |m| selected.push(m));
     }
     selected.sort_unstable();
     selected.dedup();
     let extraction = extraction_from_nodes(egraph, &selected)
         .expect("the union of the roots' derivation sets derives every root");
-    Some(extraction)
+    Ok(Some(extraction))
 }
 
 /// Whether all costs are integers whose sum is below 2^53, so that every sum of distinct

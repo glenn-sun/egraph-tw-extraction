@@ -28,6 +28,6 @@ pub use nice::{BagKind, Colouring, NiceTreeDecomposition};
 pub use scc::{SccId, SccStats, Sccs};
 pub use simplify::{Rule, SimplifyOptions, SimplifyStats};
 pub use solve::{
-    DecomposeReport, DecomposerChoice, GoatdPolicy, Solution, SolveOptions, SolveStats, Status,
-    decompose_only, solve,
+    DecomposeReport, DecomposerChoice, GoatdPolicy, GreedyStatus, Solution, SolveOptions,
+    SolveStats, Status, decompose_only, solve,
 };
