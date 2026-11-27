@@ -57,9 +57,12 @@ OPTIONS:
                             remove-lone-or-loops, collect-variables), `all` or `none`
     --allow-cycles          Allow cyclic extractions (no acyclicity requirement)
     --no-prune              Do not prune the DP with the greedy upper bound
-    --reach <R>             Reachability tracked by the DP: scc (default; only between
-                            vertices of the same nontrivial SCC) or all (between all true
-                            bag vertices, as in the 2024 preprint; same optimum, slower)
+    --reach <R>             How the DP ensures acyclicity, all with the same optimum: scc
+                            (default; reachability only between vertices of the same
+                            nontrivial SCC), all (reachability between all true bag
+                            vertices, as in the 2024 preprint; slower) or order (a linear
+                            order of the true bag vertices of each nontrivial SCC instead
+                            of their reachability)
     --timeout <S>           Stop after S seconds (wall clock)
     --memory-limit <MB>     Stop before the process's heap would exceed MB mebibytes
                             (default 4096; 0 for no limit). Checked by the DP, which uses
@@ -180,7 +183,8 @@ fn parse_args() -> Result<Option<Args>> {
     let reachability = match reach.as_deref() {
         None | Some("scc") => Reachability::Scc,
         Some("all") => Reachability::All,
-        Some(r) => bail!("unknown --reach {r:?} (expected scc or all)"),
+        Some("order") => Reachability::Order,
+        Some(r) => bail!("unknown --reach {r:?} (expected scc, all or order)"),
     };
     if decompose_only && out.is_some() {
         bail!("--decompose-only writes no extraction; use --stats instead of --out");

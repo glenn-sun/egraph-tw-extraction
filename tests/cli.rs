@@ -104,9 +104,68 @@ fn solves_fixtures_in_extraction_gym_format() {
         assert!(s["decomposition"]["width"].is_u64());
         assert!(s["decomposition"]["joins"].is_u64());
         assert!(s["dp"]["max_states"].is_u64() && s["dp"]["total_states"].is_u64());
+        check_bag_states(&s, name);
         // The binary counts its heap, so the memory limit is checked against it.
         assert!(s["dp"]["peak_heap_bytes"].is_u64());
         assert!(s["times"]["dp"].is_f64() && s["times"]["total"].is_f64());
+    }
+}
+
+/// `dp.bag_states` has one entry per bag, summing to `total_states` with maximum `max_states`.
+fn check_bag_states(s: &Value, ctx: &str) {
+    let dp = &s["dp"];
+    let per_bag: Vec<u64> = dp["bag_states"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{ctx}: stats lack dp.bag_states"))
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(per_bag.len() as u64, dp["bags"].as_u64().unwrap(), "{ctx}");
+    assert_eq!(
+        per_bag.iter().sum::<u64>(),
+        dp["total_states"].as_u64().unwrap(),
+        "{ctx}"
+    );
+    assert_eq!(
+        per_bag.iter().max().copied(),
+        dp["max_states"].as_u64(),
+        "{ctx}"
+    );
+}
+
+#[test]
+fn reach_order_is_accepted_and_bag_states_are_reported() {
+    for &name in FIXTURES {
+        let input = fixture(name);
+        let mut costs = Vec::new();
+        for reach in ["scc", "order"] {
+            let out = scratch(&format!("{name}.{reach}.out.json"));
+            let stats = scratch(&format!("{name}.{reach}.stats.json"));
+            let o = run(&[
+                input.to_str().unwrap(),
+                "--reach",
+                reach,
+                "--out",
+                out.to_str().unwrap(),
+                "--stats",
+                stats.to_str().unwrap(),
+                "-q",
+            ]);
+            assert!(
+                o.status.success(),
+                "{name} {reach}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let s = read_json(&stats);
+            assert_eq!(s["status"], "optimal", "{name} {reach}");
+            assert_eq!(s["reachability"], reach, "{name}");
+            check_bag_states(&s, &format!("{name} {reach}"));
+            costs.push(read_json(&out)["dag"].as_f64().unwrap());
+        }
+        assert!(
+            (costs[0] - costs[1]).abs() <= 1e-9 * costs[0].abs().max(1.0),
+            "{name}: {costs:?}"
+        );
     }
 }
 
@@ -127,7 +186,16 @@ fn options_are_accepted() {
         vec!["--memory-limit", "0"],
         vec!["--reach", "all"],
         vec!["--reach", "all", "--decomposer", "arboretum", "--no-prune"],
+        vec!["--reach", "order"],
+        vec![
+            "--reach",
+            "order",
+            "--decomposer",
+            "arboretum",
+            "--no-prune",
+        ],
         vec!["--allow-cycles"],
+        vec!["--allow-cycles", "--reach", "order"],
     ] {
         let out = scratch("options.out.json");
         let mut args = vec![input, "--out", out.to_str().unwrap(), "-q"];

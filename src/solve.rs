@@ -230,7 +230,8 @@ pub struct SolveOptions {
     /// Allow cyclic extractions (the setting of Goharshady, Lam and Parreaux, OOPSLA 2024).
     pub allow_cycles: bool,
     /// Which reachability the DP's summary tracks ([`Reachability::Scc`] by default;
-    /// [`Reachability::All`] only for comparison, it gives the same optimum more slowly).
+    /// [`Reachability::All`] only for comparison, it gives the same optimum more slowly;
+    /// [`Reachability::Order`] tracks linear orders instead, with the same optimum).
     pub reachability: Reachability,
     /// Prune the DP with the greedy extraction's cost.
     pub prune: bool,
