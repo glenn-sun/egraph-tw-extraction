@@ -30,6 +30,23 @@ jobs:
       - name: cargo test
         run: cargo test
 
+  msrv:
+    # Keep in sync with `rust-version` in Cargo.toml (1.88: let-chains, and goatd 0.3 requires it).
+    name: build, test (Rust 1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: cargo build
+        run: cargo build --all-targets
+      - name: cargo test
+        run: cargo test
+
   ilp:
     # The `ilp` feature builds HiGHS from source (cmake and a C++ compiler, both preinstalled
     # on GitHub's Ubuntu runners); it takes about a minute and is cached by rust-cache.
