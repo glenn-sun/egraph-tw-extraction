@@ -1130,31 +1130,6 @@ fn infeasible_egraphs() {
     }
 }
 
-#[cfg(feature = "ilp")]
-#[test]
-fn fixtures_match_the_ilp() {
-    use egraph_tw_extraction::ilp;
-    for path in fixture_paths() {
-        let eg = EGraph::from_path(&path).unwrap();
-        let sol = solve(&eg, &SolveOptions::default()).unwrap();
-        let conv = egraph_tw_extraction::Conversion::new(&eg);
-        let ilp_options = ilp::IlpOptions {
-            time_limit: Some(Duration::from_secs(20)),
-            ..ilp::IlpOptions::default()
-        };
-        let ilp = ilp::solve_circuit(&conv.circuit, &ilp_options).unwrap();
-        if ilp.status == ilp::IlpStatus::Optimal {
-            let opt = ilp.objective.unwrap();
-            let dp = sol.dag_cost.unwrap();
-            assert!(
-                (dp - opt).abs() <= 1e-6 * opt.max(1.0),
-                "{}: {dp} vs {opt}",
-                path.display()
-            );
-        }
-    }
-}
-
 #[test]
 fn goatd_policy_escalates_when_the_dp_runs_out_of_work() {
     let mut escalated = 0;

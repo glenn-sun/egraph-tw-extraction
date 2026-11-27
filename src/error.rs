@@ -65,10 +65,6 @@ pub enum Error {
     #[error("internal error: {0}")]
     Internal(String),
 
-    /// An external solver failed or returned an unusable answer.
-    #[error("solver error: {0}")]
-    Solver(String),
-
     /// An instance is too large for an exhaustive solver.
     #[error("instance too large for exhaustive search: {0}")]
     TooLarge(String),

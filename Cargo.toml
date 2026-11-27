@@ -32,15 +32,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 smallvec = { version = "1.13", features = ["union", "const_generics"] }
 thiserror = "2"
 
-# The ILP solver (HiGHS, built from source with cmake and a C++ compiler) is optional.
-good_lp = { version = "1.15", default-features = false, features = ["highs"], optional = true }
-highs = { version = "2.4", optional = true }
-
-[features]
-default = []
-## Solve the circuit's ILP model with HiGHS through `good_lp` (see the `ilp` module).
-ilp = ["dep:good_lp", "dep:highs"]
-
 # The tree decomposition backends are slow without optimization; optimize them in test and
 # debug builds too.
 [profile.dev.package.goatd]

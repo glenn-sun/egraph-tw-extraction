@@ -69,8 +69,6 @@
 //! - [`convert`]: e-graph to circuit ([`Conversion`]).
 //! - [`scc`]: strongly connected components of a circuit ([`Sccs`]).
 //! - [`simplify`]: the circuit simplification rules ([`simplify::simplify`]).
-//! - [`export`]: the minimum-cost evaluation problem as an LP file or a WCNF (MaxSAT) file.
-//! - `ilp` (with the `ilp` cargo feature): solving that problem exactly with HiGHS.
 //! - [`decompose`]: tree decompositions of a circuit's underlying undirected graph
 //!   ([`Decomposer`], with the goatd, arboretum, min-fill/min-degree elimination and PACE `.td`
 //!   backends), and a treewidth lower bound.
@@ -93,12 +91,9 @@ pub mod decompose;
 pub mod dp;
 pub mod egraph;
 pub mod error;
-pub mod export;
 pub mod extract;
 pub mod generate;
 pub mod greedy;
-#[cfg(feature = "ilp")]
-pub mod ilp;
 pub mod memory;
 pub mod nice;
 pub mod scc;
