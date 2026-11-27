@@ -1,15 +1,4 @@
 //! Greedy DAG extraction.
-//!
-//! A simple heuristic in the spirit of extraction-gym's `greedy-dag` extractors, used as a
-//! baseline and as an upper bound for exact search. For every e-class it maintains the cheapest
-//! known *derivation set*: a set of e-nodes from which the e-class is derivable (see
-//! [`crate::extract`]), costed by the sum of its distinct e-nodes. The set for e-class `C` via
-//! e-node `n` is `{n}` together with the sets of `n`'s child e-classes. Sets are improved by a
-//! worklist until no e-class gets cheaper. Finally the union of the roots' sets is turned into
-//! an acyclic extraction with [`extraction_from_nodes`], which can only lower the cost.
-//!
-//! Unlike extractors that track one choice per e-class, a derivation set stays derivable no
-//! matter how the sets of other e-classes change later, so the result is always valid.
 
 use std::collections::VecDeque;
 
@@ -23,10 +12,7 @@ struct CostSet {
     total: f64,
 }
 
-/// Greedy DAG extraction (see the [module docs](self)).
-///
-/// The result passes [`Extraction::check`]. Returns `None` if no acyclic extraction exists
-/// (some root e-class is not derivable from the whole e-graph).
+/// Greedy DAG extraction.
 pub fn greedy_dag(egraph: &EGraph) -> Option<Extraction> {
     let mut best: Vec<Option<CostSet>> = vec![None; egraph.num_classes()];
     let mut queue: VecDeque<NodeIdx> = VecDeque::new();

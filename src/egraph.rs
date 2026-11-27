@@ -1,15 +1,4 @@
 //! E-graphs and extractions.
-//!
-//! An [`EGraph`] is loaded from the [egraph-serialize] JSON format used by extraction-gym: a
-//! top-level object with a `nodes` map from node id to `{op, children, eclass, cost}` (children
-//! are *node* ids, and a child stands for that node's e-class) and a `root_eclasses` list. Other
-//! top-level fields such as `class_data` are ignored. Node and e-class ids are mapped to dense
-//! indices ([`NodeIdx`], [`ClassIdx`]) in order of first appearance in the input, so everything
-//! downstream is deterministic. The original string ids are kept for output.
-//!
-//! An [`Extraction`] chooses one e-node for each e-class in its domain.
-//!
-//! [egraph-serialize]: https://github.com/egraphs-good/egraph-serialize
 
 use std::collections::HashMap;
 use std::fmt;
@@ -94,8 +83,7 @@ impl Node {
         &self.child_classes
     }
 
-    /// The child e-nodes exactly as listed in the input. Only their e-classes matter for
-    /// extraction; they are kept so the e-graph can be written back out unchanged.
+    /// The child e-nodes exactly as listed in the input.
     pub fn child_nodes(&self) -> &[NodeIdx] {
         &self.child_nodes
     }
@@ -109,7 +97,7 @@ pub struct Class {
 }
 
 impl Class {
-    /// The e-nodes of this e-class, in input order. Never empty.
+    /// The e-nodes of this e-class, in input order.
     pub fn nodes(&self) -> &[NodeIdx] {
         &self.nodes
     }
@@ -244,7 +232,7 @@ impl EGraph {
         &self.classes[c.index()]
     }
 
-    /// The distinct root e-classes, in input order. Never empty.
+    /// The distinct root e-classes, in input order.
     pub fn roots(&self) -> &[ClassIdx] {
         &self.roots
     }
@@ -271,17 +259,6 @@ impl EGraph {
 }
 
 /// Builds an [`EGraph`] in memory, with the same validation as the JSON loader.
-///
-/// ```
-/// use egraph_tw_extraction::EGraphBuilder;
-///
-/// let mut b = EGraphBuilder::new();
-/// b.add_node("x", "x", "X", 1.0, Vec::<String>::new());
-/// b.add_node("f", "f", "F", 2.0, ["x", "x"]);
-/// b.add_root("F");
-/// let egraph = b.build().unwrap();
-/// assert_eq!(egraph.num_classes(), 2);
-/// ```
 #[derive(Clone, Default)]
 pub struct EGraphBuilder {
     nodes: IndexMap<String, RawNode>,
@@ -296,8 +273,6 @@ impl EGraphBuilder {
     }
 
     /// Adds an e-node with the given id, operator, e-class id, cost and child *node* ids.
-    ///
-    /// A repeated node id makes [`build`](Self::build) fail with [`Error::DuplicateNode`].
     pub fn add_node<S: Into<String>>(
         &mut self,
         id: impl Into<String>,
@@ -321,16 +296,13 @@ impl EGraphBuilder {
         self
     }
 
-    /// Marks an e-class (by id) as a root. Repeated roots are ignored.
+    /// Marks an e-class (by id) as a root.
     pub fn add_root(&mut self, class: impl Into<String>) -> &mut Self {
         self.roots.push(class.into());
         self
     }
 
     /// Validates the input and builds the e-graph.
-    ///
-    /// Fails if a node id is repeated, a child or root id is unknown, a cost is negative, NaN
-    /// or infinite, or there are no roots.
     pub fn build(self) -> Result<EGraph> {
         if let Some(id) = self.duplicate {
             return Err(Error::DuplicateNode(id));
@@ -423,11 +395,6 @@ impl EGraphBuilder {
 }
 
 /// An extraction: a choice of one e-node for each e-class in its domain.
-///
-/// An extraction is *valid* for an e-graph (see [`check`](Self::check)) if every root e-class is
-/// in the domain, every chosen e-node belongs to the e-class it was chosen for, the child
-/// e-classes of every chosen e-node reachable from the roots are in the domain, and the chosen
-/// e-nodes reachable from the roots form no cycle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extraction {
     choices: Vec<Option<NodeIdx>>,
@@ -483,8 +450,7 @@ impl Extraction {
         self.choices.iter().all(Option::is_none)
     }
 
-    /// The e-classes in the domain reachable from the roots through chosen e-nodes, in DFS
-    /// preorder. E-classes outside the domain are skipped.
+    /// The e-classes reachable from the roots through chosen e-nodes, in DFS preorder.
     pub fn reachable_classes(&self, egraph: &EGraph) -> Vec<ClassIdx> {
         let mut seen = vec![false; self.choices.len()];
         let mut order = Vec::new();
@@ -512,9 +478,6 @@ impl Extraction {
     }
 
     /// DAG cost: the sum of the costs of the distinct chosen e-nodes reachable from the roots.
-    ///
-    /// Meaningful for extractions that pass [`check`](Self::check); e-classes outside the domain
-    /// contribute nothing. Terminates even on cyclic extractions.
     pub fn dag_cost(&self, egraph: &EGraph) -> f64 {
         self.reachable_classes(egraph)
             .into_iter()
@@ -522,12 +485,7 @@ impl Extraction {
             .sum()
     }
 
-    /// Tree cost, as in extraction-gym: the cost of the extracted terms with shared subterms
-    /// counted once per occurrence, summed over the (distinct) roots.
-    ///
-    /// This can be exponentially larger than the DAG cost, so it is an `f64` and may be huge.
-    /// Meaningful for extractions that pass [`check`](Self::check); e-classes outside the domain
-    /// contribute nothing, and a cyclic extraction has infinite tree cost.
+    /// Tree cost: the cost of the extracted terms without sharing, summed over the roots.
     pub fn tree_cost(&self, egraph: &EGraph) -> f64 {
         let mut memo: Vec<Option<f64>> = vec![None; self.choices.len()];
         let mut mark = vec![Mark::Unvisited; self.choices.len()];
@@ -575,11 +533,7 @@ impl Extraction {
         total
     }
 
-    /// Checks that the extraction is valid for `egraph` (see the type-level docs).
-    ///
-    /// This is extraction-gym's `ExtractionResult::check` plus a check that the chosen e-nodes
-    /// reachable from the roots are acyclic. Unreachable choices only need to be in the right
-    /// e-class.
+    /// Checks that the extraction is valid for `egraph`.
     pub fn check(&self, egraph: &EGraph) -> Result<(), CheckError> {
         assert_eq!(
             self.choices.len(),
@@ -636,9 +590,7 @@ impl Extraction {
         Ok(())
     }
 
-    /// Like [`check`](Self::check), but allows cycles: checks that every chosen e-node is in its
-    /// e-class, every root is extracted, and every e-class reachable from the roots has its
-    /// children extracted. This is the validity condition of cyclic-allowed extraction.
+    /// Like [`check`](Self::check), but allows cycles.
     pub fn check_allow_cycles(&self, egraph: &EGraph) -> Result<(), CheckError> {
         assert_eq!(
             self.choices.len(),
@@ -689,9 +641,6 @@ impl Extraction {
     }
 
     /// Builds an extraction from `(class id, node id)` pairs of original ids.
-    ///
-    /// Fails on unknown ids. Whether each e-node belongs to its e-class is left to
-    /// [`check`](Self::check).
     pub fn from_ids<'a>(
         egraph: &EGraph,
         pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -711,8 +660,7 @@ impl Extraction {
         Ok(out)
     }
 
-    /// Parses an extraction from a JSON object mapping e-class ids to e-node ids, as written by
-    /// [`to_json_string`](Self::to_json_string).
+    /// Parses an extraction from a JSON object mapping e-class ids to e-node ids.
     pub fn from_json_str(egraph: &EGraph, json: &str) -> Result<Self> {
         let map: IndexMap<String, String> = serde_json::from_str(json)?;
         Self::from_ids(egraph, map.iter().map(|(c, n)| (c.as_str(), n.as_str())))

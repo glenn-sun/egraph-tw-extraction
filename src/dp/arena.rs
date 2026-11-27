@@ -1,4 +1,4 @@
-//! The back-pointer arena (`docs/dp.md` §7.1).
+//! The back-pointer arena.
 //!
 //! Every table entry at a leaf, insert or join bag owns one [`Record`] saying how it was
 //! built; an entry at a forget bag reuses its child's record. Records are pushed when a table

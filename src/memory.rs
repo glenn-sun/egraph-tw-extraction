@@ -1,19 +1,4 @@
 //! Measuring live heap memory, for the DP's memory limit.
-//!
-//! The DP's own estimate of its memory ([`crate::dp::DpStats::peak_bytes`]) counts table entries
-//! and is deterministic, but it cannot see everything: hash-table slack after growth,
-//! temporary copies while a table is sorted, allocator rounding, and the rest of the program.
-//! A program that wants a hard limit installs [`CountingAllocator`] as its global allocator:
-//!
-//! ```
-//! use egraph_tw_extraction::memory::CountingAllocator;
-//!
-//! #[global_allocator]
-//! static ALLOCATOR: CountingAllocator = CountingAllocator;
-//! ```
-//!
-//! The DP then checks the limit against [`live_bytes`], the number of bytes currently allocated
-//! by the whole process, instead of its estimate. The command-line tool does this.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,8 +7,7 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// A global allocator that forwards to the system allocator and counts the bytes currently
-/// allocated. See the [module docs](self).
+/// A global allocator that counts the bytes currently allocated.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CountingAllocator;
 
@@ -83,16 +67,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
-/// The bytes currently allocated by the process, if [`CountingAllocator`] is the global
-/// allocator (and has allocated anything); `None` otherwise.
+/// The bytes currently allocated, if [`CountingAllocator`] is installed.
 pub fn live_bytes() -> Option<usize> {
     INSTALLED
         .load(Ordering::Relaxed)
         .then(|| LIVE.load(Ordering::Relaxed))
 }
 
-/// The largest value of [`live_bytes`] since the start or the last [`reset_peak`], if
-/// [`CountingAllocator`] is installed.
+/// The peak of [`live_bytes`] since the last [`reset_peak`].
 pub fn peak_bytes() -> Option<usize> {
     INSTALLED
         .load(Ordering::Relaxed)

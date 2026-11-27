@@ -1,70 +1,4 @@
 //! The end-to-end extraction pipeline.
-//!
-//! [`solve`] runs every stage on an e-graph:
-//!
-//! 1. **greedy**: a greedy DAG extraction ([`crate::greedy`]), whose cost bounds the optimum and
-//!    is used for pruning;
-//! 2. **convert**: e-graph to circuit ([`Conversion`]);
-//! 3. **simplify**: the simplification rules ([`crate::simplify`]); if they prove that no
-//!    solution exists the status is [`Status::Infeasible`];
-//! 4. **decompose**: a tree decomposition of the simplified circuit's underlying undirected
-//!    graph ([`DecomposerChoice`]; by default a quick elimination order, then goatd under the
-//!    adaptive [`GoatdPolicy`] if needed);
-//! 5. **nice**: the nice tree decomposition rooted at the root gate, and its bit colouring
-//!    (widths above 63 give [`Status::WidthTooLarge`]);
-//! 6. **sccs**: strongly connected components of the simplified circuit;
-//! 7. **dp**: the dynamic program ([`crate::dp`]);
-//! 8. **extract**: the e-nodes selected by the true variables of the DP's solution (through
-//!    provenance), turned into an extraction by the ranked walk
-//!    ([`extraction_from_nodes`]) or, with cycles allowed, the greatest-fixpoint walk
-//!    ([`extraction_from_nodes_allow_cycles`]);
-//! 9. **check**: the extraction is checked ([`Extraction::check`], or
-//!    [`Extraction::check_allow_cycles`]) and its DAG cost must equal the DP's optimum.
-//!
-//! Every failed consistency check is reported as [`Error::Internal`]; an extraction is only
-//! returned with status [`Status::Optimal`] once it has passed them all.
-//!
-//! # Decomposition budget
-//!
-//! goatd's work budget is deterministic but has a fixed cost: a one-second budget takes about a
-//! second (on tiny graphs sometimes several), which would dominate easy instances. Most
-//! benchmark instances reach their best width with a budget of about a millisecond; a few wide
-//! ones improve a lot with more. And whether a better decomposition pays off depends on how
-//! long the DP takes, which the width alone predicts poorly.
-//!
-//! [`GoatdPolicy`] therefore interleaves the two. goatd first runs with a small budget (1 ms
-//! of work by default). The DP then gets a work allowance worth about as much time as the next,
-//! ten times larger, decomposition budget. If it finishes, that decomposition was not needed.
-//! If not (or if the width is above 63), goatd runs with the larger budget, the narrower
-//! decomposition is kept, and the DP starts over with a ten times larger allowance, up to the
-//! maximum budget (1 s by default), after which the DP runs without a work limit. Since each
-//! step costs ten times the previous one, the total is within a small factor of the best
-//! single choice of budget. Budgets are measured by goatd's work meter and allowances by the
-//! DP's candidate count, so the policy is deterministic. The other backends run once.
-//!
-//! **Fast path.** goatd's smallest budget still has a fixed cost of several milliseconds, even
-//! on a graph of a few vertices, which would dominate the easy instances (half of the fuzz and
-//! egg circuits have width at most 3 after simplification, and everything else takes well
-//! under a millisecond on them). So before goatd, the policy runs a greedy min-fill elimination
-//! order ([`Elimination`]; min-degree if min-fill stops at its caps) and computes a treewidth
-//! lower bound ([`lower_bound`](decompose::lower_bound): degeneracy and contraction
-//! degeneracy). Both stop after a work linear in the size of the graph, and the heuristic also
-//! at width 63, so on large graphs they cost a small fraction of a goatd run. Then:
-//!
-//! - if the quick decomposition's width equals the lower bound, it is optimal and no goatd
-//!   run can improve it: the DP runs on it without a work limit, and goatd never runs;
-//! - otherwise the quick decomposition is the first step of the schedule: the DP gets the
-//!   allowance worth the first goatd budget (10,000 candidates by default, about a
-//!   millisecond), and if it needs more, goatd takes over as above. goatd's decomposition
-//!   replaces the quick one unless it is wider: at equal width, goatd's are usually cheaper
-//!   for the DP (on several flexc circuits, a third fewer candidates).
-//!
-//! So the fast path accepts a decomposition either because its width is provably optimal or
-//! because the DP on it is cheap, measured rather than predicted from the width; when it does
-//! not, it costs at most the allowance plus the capped heuristics.
-//!
-//! The lower bound also ends goatd's escalation as soon as a decomposition meets it. Like the
-//! rest of the policy, the fast path is deterministic.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -104,15 +38,13 @@ pub enum Status {
     /// The tree decomposition is too wide for the DP (width above 63).
     #[serde(rename = "width-too-large")]
     WidthTooLarge,
-    /// The DP stopped at the memory limit (it checks before allocating, so the limit is not
-    /// exceeded), or ran out of back-pointer ids.
+    /// The DP stopped at the memory limit or ran out of back-pointer ids.
     #[serde(rename = "oom")]
     OutOfMemory,
 }
 
 impl Status {
-    /// The status as written in output files: `optimal`, `infeasible`, `timeout`,
-    /// `width-too-large` or `oom`.
+    /// The status as written in output files.
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Optimal => "optimal",
@@ -130,15 +62,7 @@ impl fmt::Display for Status {
     }
 }
 
-/// The adaptive goatd budget policy (see the [module docs](self#decomposition-budget)).
-///
-/// goatd first runs with a work budget of `initial`. After a run with budget `b < max`, the DP
-/// may generate at most `dp_candidates_per_ms` candidates per millisecond of the *next*
-/// budget `min(10 b, max)`. If it needs more, or the width is above 63, or it hits the memory
-/// limit, goatd runs again with the next budget, the narrower of the two decompositions is kept
-/// (the earlier one on a tie), and the DP starts over. After the run with budget `max`, the DP
-/// runs without a work limit. Everything is measured in deterministic units (goatd's work
-/// meter and the DP's candidate count), so the outcome does not depend on machine speed.
+/// The adaptive goatd budget policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GoatdPolicy {
     /// The seed of goatd's randomized orders.
@@ -148,18 +72,13 @@ pub struct GoatdPolicy {
     /// The largest work budget.
     pub max: Duration,
     /// The DP's allowance per millisecond of the next decomposition budget, in candidates.
-    /// The default, 10,000, is about what the DP generates per millisecond on the benchmark
-    /// e-graphs, so a DP attempt costs roughly as much time as the decomposition it might
-    /// make unnecessary.
     pub dp_candidates_per_ms: u64,
-    /// Try a quick elimination-order decomposition and a treewidth lower bound before goatd
-    /// (see the [module docs](self#decomposition-budget)).
+    /// Try a quick elimination-order decomposition and a treewidth lower bound first.
     pub fast_path: bool,
 }
 
 impl Default for GoatdPolicy {
-    /// Seed 0, budgets from 1 ms to 1 s, 10,000 candidates per millisecond, with the fast
-    /// path.
+    /// Seed 0, budgets from 1 ms to 1 s, 10,000 candidates per millisecond, with the fast path.
     fn default() -> Self {
         Self {
             seed: 0,
@@ -172,8 +91,7 @@ impl Default for GoatdPolicy {
 }
 
 impl GoatdPolicy {
-    /// A single goatd run with the given work budget (no fast path), followed by the DP
-    /// without a work limit.
+    /// A single goatd run with the given work budget.
     pub fn fixed(budget: Duration) -> Self {
         Self {
             initial: budget,
@@ -193,9 +111,7 @@ pub enum DecomposerChoice {
     Arboretum,
     /// A greedy elimination order, without caps.
     Elimination(EliminationHeuristic),
-    /// A decomposition read from a PACE `.td` file. It must decompose the graph of the
-    /// *simplified* circuit (as written by [`crate::decompose::pace::write_gr`] for
-    /// [`UndirectedGraph::from_circuit`] of it).
+    /// A decomposition read from a PACE `.td` file.
     Pace(PathBuf),
     /// Any other [`Decomposer`], run once.
     Custom(Arc<dyn Decomposer + Send + Sync>),
@@ -222,31 +138,24 @@ impl fmt::Debug for DecomposerChoice {
 /// Options of [`solve`].
 #[derive(Clone, Debug)]
 pub struct SolveOptions {
-    /// The simplification rules (use [`SimplifyOptions::none`] to skip simplification). Its
-    /// `allow_cycles` flag is overridden by [`allow_cycles`](Self::allow_cycles).
+    /// The simplification rules (use [`SimplifyOptions::none`] to skip simplification).
     pub simplify: SimplifyOptions,
     /// The tree decomposition algorithm.
     pub decomposer: DecomposerChoice,
     /// Allow cyclic extractions (the setting of Goharshady, Lam and Parreaux, OOPSLA 2024).
     pub allow_cycles: bool,
-    /// Which reachability the DP's summary tracks ([`Reachability::Scc`] by default;
-    /// [`Reachability::All`] only for comparison, it gives the same optimum more slowly;
-    /// [`Reachability::Order`] tracks linear orders instead, with the same optimum).
+    /// How the DP ensures acyclicity.
     pub reachability: Reachability,
     /// Prune the DP with the greedy extraction's cost.
     pub prune: bool,
-    /// Overall wall-clock limit. Simplification and the DP stop when it passes; a running
-    /// tree decomposition backend cannot be interrupted, but the DP then stops before its
-    /// first bag.
+    /// Overall wall-clock limit.
     pub timeout: Option<Duration>,
-    /// Memory limit of the DP in bytes (see [`DpOptions::memory_limit`]); `None` for no
-    /// limit. The default is [`dp::DEFAULT_MEMORY_LIMIT`] (4 GiB).
+    /// Memory limit of the DP in bytes; `None` for no limit.
     pub memory_limit: Option<usize>,
 }
 
 impl Default for SolveOptions {
-    /// All simplification rules, goatd with the default [`GoatdPolicy`], acyclic extraction,
-    /// SCC reachability, pruning on, no timeout, a memory limit of 4 GiB.
+    /// All rules, adaptive goatd, acyclic, SCC reachability, pruning, 4 GiB memory limit.
     fn default() -> Self {
         Self {
             simplify: SimplifyOptions::all(),
@@ -285,8 +194,7 @@ impl EGraphStats {
 /// One run of a decomposition backend.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DecomposerRun {
-    /// The backend: `goatd`, `arboretum`, `min-fill`, `min-degree`, `pace-td` or a custom
-    /// backend's name.
+    /// The backend name.
     pub backend: &'static str,
     /// The goatd work budget in seconds, if the backend is goatd.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,8 +214,7 @@ pub struct DpAttempt {
     pub max_candidates: Option<u64>,
     /// The candidates it generated.
     pub candidates: u64,
-    /// How it ended: `optimal`, `no-solution`, `work-limit`, `deadline`, `memory` or
-    /// `arena-full`.
+    /// How it ended: `optimal`, `no-solution`, `work-limit`, `deadline`, `memory` or `arena-full`.
     pub result: &'static str,
     /// Wall-clock time in seconds.
     pub seconds: f64,
@@ -318,8 +225,7 @@ pub struct DpAttempt {
 pub struct DecompositionStats {
     /// The backend's name.
     pub decomposer: String,
-    /// The runs, in order. With goatd's policy, the first one may be the fast path's
-    /// elimination order (none if it stopped at its caps).
+    /// The runs, in order.
     pub runs: Vec<DecomposerRun>,
     /// The treewidth lower bound of the fast path, if it ran.
     pub lower_bound: Option<usize>,
@@ -362,8 +268,7 @@ pub struct StageTimes {
     pub total: f64,
 }
 
-/// Statistics of a [`solve`] run, serializable as JSON. Everything except the times is
-/// deterministic.
+/// Statistics of a [`solve`] run, serializable as JSON.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SolveStats {
     /// The outcome.
@@ -380,8 +285,7 @@ pub struct SolveStats {
     pub greedy_cost: Option<f64>,
     /// The pruning bound given to the DP, if pruning was on and greedy found an extraction.
     pub pruning_bound: Option<f64>,
-    /// Simplification: sizes before and after, per-rule statistics. Absent if the e-graph
-    /// was not simplified because of an earlier stop.
+    /// Simplification: sizes before and after, per-rule statistics.
     pub simplify: Option<SimplifyStats>,
     /// SCCs of the simplified circuit.
     pub sccs: Option<SccStats>,
@@ -402,16 +306,13 @@ pub struct SolveStats {
 pub struct Solution {
     /// The outcome.
     pub status: Status,
-    /// The optimal extraction: `Some` exactly when the status is [`Status::Optimal`]. It has
-    /// passed [`Extraction::check`] (or [`Extraction::check_allow_cycles`]).
+    /// The optimal extraction: `Some` exactly when the status is [`Status::Optimal`].
     pub extraction: Option<Extraction>,
     /// The DAG cost of [`extraction`](Self::extraction), equal to the DP's optimum.
     pub dag_cost: Option<f64>,
     /// The tree cost of [`extraction`](Self::extraction) (infinite if it is cyclic).
     pub tree_cost: Option<f64>,
     /// The greedy DAG extraction computed as the upper bound, if an acyclic extraction exists.
-    /// It is not optimal in general; callers that want a fallback for non-optimal statuses
-    /// can use it, labelled as such.
     pub greedy: Option<Extraction>,
     /// Statistics.
     pub stats: SolveStats,
@@ -421,16 +322,7 @@ fn secs(t: Instant) -> f64 {
     t.elapsed().as_secs_f64()
 }
 
-/// Computes an optimal acyclic extraction of `egraph` (or an optimal possibly cyclic one with
-/// [`SolveOptions::allow_cycles`]). See the [module docs](self) for the stages.
-///
-/// Non-optimal outcomes (no solution, timeout, width too large, memory limit) are reported
-/// through [`Solution::status`], not as errors.
-///
-/// # Errors
-/// - A failure of the decomposition backend (for example an unreadable or mismatched PACE
-///   file).
-/// - [`Error::Internal`] if a consistency check fails, which indicates a bug.
+/// Computes an optimal acyclic extraction of `egraph`.
 pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     let start = Instant::now();
     let deadline = options.timeout.map(|t| start + t);
@@ -506,7 +398,7 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
 
     // 5-7. Decompose, build the nice decomposition and its colouring, run the DP. With goatd,
     // a DP attempt that needs more work than the next decomposition budget is worth triggers
-    // that decomposition and a new attempt (see the module docs).
+    // that decomposition and a new attempt.
     let graph = UndirectedGraph::from_circuit(&circuit)?;
     let mut schedule = Schedule::new(&options.decomposer)?;
     let mut dstats = DecompositionStats {
@@ -745,33 +637,16 @@ pub struct DecomposeReport {
     /// The input size.
     pub egraph: EGraphStats,
     /// Simplification: sizes before and after, per-rule statistics (absent if infeasible).
-    /// Without simplification, `before` and `after` are both the converted circuit.
     pub simplify: Option<SimplifyStats>,
     /// SCCs of the (simplified) circuit.
     pub sccs: Option<SccStats>,
-    /// The decomposition. With goatd's adaptive policy, every budget of the schedule is run
-    /// (see [`decompose_only`]); `width` and the bag counts are those of the narrowest.
+    /// The decomposition.
     pub decomposition: Option<DecompositionStats>,
     /// Time per stage (only `convert`, `simplify`, `sccs`, `decompose`, `nice` and `total`).
     pub times: StageTimes,
 }
 
-/// Runs the stages of [`solve`] up to the tree decomposition, without the DP: conversion,
-/// simplification (as configured by `options`), SCCs and the decomposition of the circuit's
-/// graph, and reports their statistics. Meant for measuring the effect of simplification on
-/// circuit size and width.
-///
-/// With goatd under its adaptive [`GoatdPolicy`] there is no DP to decide whether a larger
-/// budget is worth it, so every budget of the schedule runs (by default 1 ms, 10 ms, 100 ms
-/// and 1 s of work) and the narrowest decomposition is reported, which is the one the DP
-/// would see after the last escalation. The fast path is skipped, so that the report shows
-/// goatd's widths. Other backends run once. The nice tree decomposition
-/// is built (if the width is at most 63) to report its bag and join counts.
-/// [`SolveOptions::timeout`] only limits simplification; a running decomposition backend
-/// cannot be interrupted.
-///
-/// # Errors
-/// A failure of the decomposition backend, or of building the nice decomposition.
+/// Runs the stages of [`solve`] up to the tree decomposition.
 pub fn decompose_only(egraph: &EGraph, options: &SolveOptions) -> Result<DecomposeReport> {
     let start = Instant::now();
     let deadline = options.timeout.map(|t| start + t);

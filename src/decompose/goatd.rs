@@ -10,31 +10,15 @@ use crate::error::Result;
 /// How long the [`Goatd`] portfolio may run, and on which clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoatdBudget {
-    /// No clock: goatd's schedule bounded by a count of candidates (at most 100 sampled
-    /// restarts, no FlowCutter candidate). Deterministic, but its running time grows with the
-    /// graph and is not bounded in advance.
+    /// goatd's schedule bounded by a count of candidates.
     Count,
-    /// A budget measured in charged graph work rather than wall time (goatd's `meter`): the
-    /// full budgeted schedule, including the trailing FlowCutter candidate, runs until the
-    /// work equivalent of this duration has been spent (goatd calibrates about 775,000 work
-    /// units per millisecond). The portfolio stops starting candidates at half the budget and
-    /// ends at the full budget.
-    ///
-    /// The same graph, seed and budget always give the same decomposition, independent of
-    /// machine load. The one exception is a wall-clock safety limit inside the vendored
-    /// FlowCutter code, equal to the budget, which could fire first on a machine much slower
-    /// than goatd's calibration.
+    /// A budget in units of graph work equivalent to this duration.
     Work(Duration),
-    /// A wall-clock budget, with the same schedule as [`GoatdBudget::Work`]. Not
-    /// deterministic: the result depends on machine speed and load.
+    /// A wall-clock budget, with the same schedule as [`GoatdBudget::Work`].
     WallClock(Duration),
 }
 
-/// The `goatd` portfolio: greedy elimination orders, nested dissection and FlowCutter under one
-/// budget, keeping the narrowest decomposition (ties broken by total bag size).
-///
-/// The default is seed 0 and a work budget of one second ([`GoatdBudget::Work`]), which is
-/// deterministic.
+/// The `goatd` tree decomposition portfolio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Goatd {
     /// The seed of the portfolio's randomized orders.

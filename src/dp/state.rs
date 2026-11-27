@@ -1,5 +1,5 @@
-//! The summary (DP state) and its bitset encoding (`docs/dp.md` §3.3), and the slot
-//! enumeration of the order state (`docs/dp-order.md` §4.2).
+//! The summary (DP state) and its bitset encoding, and the slot enumeration of the order
+//! state.
 
 use smallvec::SmallVec;
 
@@ -17,8 +17,8 @@ pub(crate) const INLINE_ROWS: usize = 4;
 /// - `rows`: for each true bag vertex in a nontrivial SCC (in increasing colour order), the
 ///   mask of the true bag vertices of the same SCC that it reaches by a path of true vertices.
 ///   With [`Reachability::Order`](super::Reachability::Order), the mask of the true bag
-///   vertices of the same SCC that come *after* it in the state's linear order of that SCC
-///   (`docs/dp-order.md` §2.2), so the rows of one SCC have popcounts `0, 1, ..., m - 1`.
+///   vertices of the same SCC that come *after* it in the state's linear order of that SCC,
+///   so the rows of one SCC have popcounts `0, 1, ..., m - 1`.
 ///
 /// Which rows exist is determined by `eval` and the bag, so equal summaries have equal
 /// encodings. The derived order (by `eval`, then `known`, then the rows lexicographically) is
@@ -87,8 +87,8 @@ pub(crate) fn close_transitively(rows: &mut [u64], owners: u64) -> bool {
         .all(|(c, &row)| row & (1u64 << c) == 0)
 }
 
-/// The linear order of the true bag vertices of the inserted vertex's SCC in an order state,
-/// and the admissible slots of the inserted vertex (`docs/dp-order.md` §4.2).
+/// The linear order of the true bag vertices of the inserted vertex's SCC in an order state, and
+/// the admissible slots of the inserted vertex.
 #[derive(Clone, Debug)]
 pub(crate) struct Slots {
     /// The smallest admissible slot.
@@ -144,9 +144,9 @@ impl Slots {
 }
 
 /// The rows after placing a cyclic vertex of colour `colour` in the chain `chain_set` with
-/// predecessors `before` (`docs/dp-order.md` §4.2): bit `colour` is added to the rows of
-/// `before`, and the vertex's own row, `chain_set & !before`, is inserted at its rank among
-/// `owners` (the true cyclic bag vertices whose rows `rows` are, without the new vertex).
+/// predecessors `before`: bit `colour` is added to the rows of `before`, and the vertex's own row,
+/// `chain_set & !before`, is inserted at its rank among `owners` (the true cyclic bag vertices
+/// whose rows `rows` are, without the new vertex).
 pub(crate) fn insert_in_order(
     rows: &[u64],
     owners: u64,

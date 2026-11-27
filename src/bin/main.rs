@@ -1,5 +1,4 @@
-//! Command-line interface: optimal extraction of an e-graph in the egraph-serialize JSON format,
-//! with output in extraction-gym's result format. Run with `--help` for usage.
+//! Command-line interface.
 
 #![warn(missing_docs)]
 
@@ -33,63 +32,35 @@ egraph-tw-extraction: optimal acyclic e-graph extraction via treewidth
 USAGE:
     egraph-tw-extraction <INPUT.json> [OPTIONS]
 
-INPUT is an e-graph in the egraph-serialize JSON format (as used by extraction-gym).
+INPUT is an e-graph in the egraph-serialize JSON format.
 
 OPTIONS:
-    --out <FILE>            Write the result in extraction-gym's format (name, extractor,
-                            tree, dag, micros) plus `status`, `fallback` and `choices`
-                            (the chosen e-node of each e-class)
-    --stats <FILE>          Write statistics as JSON: circuit sizes before and after
-                            simplification, per-rule removals, SCCs, decomposition width,
-                            bags and joins, DP states, time per stage, status
-    --decomposer <D>        goatd (default), arboretum, min-fill, min-degree, or
-                            pace:<FILE.td> (a PACE tree decomposition of the simplified
-                            circuit's graph; see --write-gr)
-    --goatd-budget <S>      Run goatd once with a work budget of S seconds instead of the
-                            adaptive policy (a quick min-fill decomposition first, then
-                            goatd from 1 ms, escalating up to 1 s for wide graphs)
-    --no-fast-path          With goatd's adaptive policy, skip the quick min-fill
-                            decomposition and lower bound and start with goatd
-    --no-simplify           Skip the simplification rules
-    --rules <LIST>          Apply only these simplification rules: comma-separated names or
-                            numbers 1-7 (remove-unreachable, contract-indegree-one,
-                            contract-same-gate, same-gate-no-shortcut, factoring,
-                            remove-lone-or-loops, collect-variables), `all` or `none`
-    --allow-cycles          Allow cyclic extractions (no acyclicity requirement)
+    --out <FILE>            Write the result as JSON in extraction-gym's format
+    --stats <FILE>          Write run statistics as JSON
+    --decomposer <D>        goatd (default), arboretum, min-fill, min-degree or pace:<FILE.td>
+    --goatd-budget <S>      Run goatd once with a work budget of S seconds
+    --no-fast-path          Skip the min-fill decomposition tried before goatd
+    --no-simplify           Skip simplification
+    --rules <LIST>          Comma-separated simplification rules (names or 1-7), all or none
+    --allow-cycles          Allow cyclic extractions
     --no-prune              Do not prune the DP with the greedy upper bound
-    --reach <R>             How the DP ensures acyclicity, all with the same optimum: scc
-                            (default; reachability only between vertices of the same
-                            nontrivial SCC), all (reachability between all true bag
-                            vertices, as in the 2024 preprint; slower) or order (a linear
-                            order of the true bag vertices of each nontrivial SCC instead
-                            of their reachability)
-    --timeout <S>           Stop after S seconds (wall clock)
-    --memory-limit <MB>     Stop before the process's heap would exceed MB mebibytes
-                            (default 4096; 0 for no limit). Checked by the DP, which uses
-                            nearly all of the memory
-    --write-gr <FILE>       Write the simplified circuit's graph in PACE .gr format (for an
-                            external tree decomposition solver), then solve as usual
-    --decompose-only        Stop after the tree decomposition: no DP and no --out file.
-                            --stats then gets the circuit sizes, SCCs and decomposition;
-                            with goatd's adaptive policy every budget (1 ms to 1 s) runs,
-                            without the fast path, and the narrowest decomposition is
-                            reported
+    --reach <R>             DP acyclicity state: scc (default), all or order
+    --timeout <S>           Stop after S seconds
+    --memory-limit <MB>     Heap limit in MiB (default 4096; 0 for none)
+    --write-gr <FILE>       Write the simplified circuit's graph in PACE .gr format
+    --decompose-only        Stop after the tree decomposition
     -q, --quiet             Do not print the summary line
     -h, --help              Print this help
     -V, --version           Print the version
 
 EXIT STATUS:
-    0   optimal extraction found (with --decompose-only: decomposed)
-    1   error (unreadable input, bad decomposition file, internal error)
+    0   optimal (with --decompose-only: decomposed)
+    1   error
     2   invalid command line
-    10  infeasible: no acyclic extraction exists (with --allow-cycles: no extraction)
+    10  infeasible
     11  timeout
-    12  the tree decomposition is too wide (width above 63)
+    12  tree decomposition too wide
     13  memory limit exceeded
-
-On a status other than optimal, --out still gets a file: its `status` field says why, and if
-a greedy extraction exists it is written with `fallback: true` (it is not optimal); otherwise
-`tree` and `dag` are null.
 ";
 
 /// Parsed command line.

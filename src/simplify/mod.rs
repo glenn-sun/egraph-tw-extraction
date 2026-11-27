@@ -1,41 +1,4 @@
 //! Circuit simplification.
-//!
-//! The simplifier rewrites a circuit with the seven *simplification rules* of *E-Graphs as
-//! Circuits, and Optimal Extraction via Treewidth* (Sun, Zhang, Ni, 2024), in the sound versions
-//! specified and proved in `docs/simplification.md`:
-//!
-//! 1. [remove unreachable](Rule::RemoveUnreachable): delete vertices with no path to the root;
-//! 2. [contract indegree one](Rule::ContractIndegreeOne): merge a gate with a single input into
-//!    that input;
-//! 3. [contract same gate](Rule::ContractSameGate): merge a gate whose only output has the same
-//!    gate type into that output;
-//! 4. [same gate no shortcut](Rule::SameGateNoShortcut): delete an edge `w -> u` that is implied
-//!    by another path from `w` to `u` through gates of `u`'s type;
-//! 5. [factoring](Rule::Factoring): rewrite `(w ∨ y_1) ∧ … ∧ (w ∨ y_k)` into
-//!    `w ∨ (y_1 ∧ … ∧ y_k)` (and dually);
-//! 6. [remove lone OR loops](Rule::RemoveLoneOrLoops): fix to false a vertex that is true only
-//!    on a cycle (needs acyclicity, so it is disabled in `allow_cycles` mode);
-//! 7. [collect variables](Rule::CollectVariables): merge variables with the same outputs.
-//!
-//! [`simplify`] applies the enabled rules in rounds until a round changes nothing. Within a
-//! round, each rule is one pass that uses a worklist (rules 2 and 3) or a single sweep (the
-//! others) rather than rescanning the whole circuit after every change; all rules except
-//! factoring reach their own fixpoint in one pass. Everything is deterministic: the same circuit
-//! and options always give the same result.
-//!
-//! # Correctness
-//!
-//! Every single rewrite is justified on the circuit as it is at that moment and satisfies the two
-//! obligations of `docs/simplification.md`: optimal valid evaluations do not get more expensive
-//! (*down*), and every acyclic justification of the result lifts to one of the input whose
-//! selected e-nodes are covered by the provenance of the result's true variables (*up*). So the
-//! optimum is unchanged, and an optimal solution of the simplified circuit, read back through
-//! [`Provenance::selects`](crate::Provenance::selects), yields an optimal extraction.
-//!
-//! The simplifier maintains the invariant that the [`selects`](crate::Provenance::selects) sets
-//! of distinct live variables are pairwise disjoint (variables are only ever merged, never
-//! copied), so a variable's cost is exactly the total cost of the e-nodes it selects. The root
-//! is never removed or merged away and never gains outputs.
 
 mod collect_variables;
 mod contract_indegree_one;
@@ -55,24 +18,20 @@ use serde::{Serialize, Serializer};
 use crate::circuit::{Circuit, CircuitStats, Gate, VertexId};
 use crate::error::{Error, Result};
 
-/// A simplification rule. The discriminants are the rule numbers of the paper.
+/// A simplification rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rule {
     /// Rule 1: remove vertices that have no path to the root.
     RemoveUnreachable = 1,
     /// Rule 2: contract a non-root vertex with exactly one input (not itself) into that input.
     ContractIndegreeOne = 2,
-    /// Rule 3: contract a gate with exactly one output (not itself) of the same gate type into
-    /// that output.
+    /// Rule 3: contract a gate into its single output of the same gate type.
     ContractSameGate = 3,
-    /// Rule 4: delete an edge `w -> u` if there is another path from `w` to `u` whose
-    /// intermediate vertices all have `u`'s gate type.
+    /// Rule 4: delete an edge `w -> u` implied by a path through gates of `u`'s type.
     SameGateNoShortcut = 4,
-    /// Rule 5: factor a common input `w` out of several single-output inputs of opposite gate
-    /// type.
+    /// Rule 5: factor a common input `w` out of several single-output inputs of opposite gate type.
     Factoring = 5,
-    /// Rule 6: fix to false every vertex that lies on a cycle which would be true whenever the
-    /// vertex is (a self-loop, or a cycle through it with at most one non-AND gate).
+    /// Rule 6: fix to false every vertex on a cycle that is true whenever the vertex is.
     RemoveLoneOrLoops = 6,
     /// Rule 7: merge variables with the same outputs, all of which are AND gates.
     CollectVariables = 7,
@@ -90,9 +49,7 @@ impl Rule {
         Rule::CollectVariables,
     ];
 
-    /// The order in which [`simplify`] applies the rules within a round. It follows the
-    /// original prototype: the cheap structural rules first, then the loop and shortcut rules,
-    /// then factoring and collecting variables.
+    /// The order in which [`simplify`] applies the rules within a round.
     pub const EXECUTION_ORDER: [Rule; 7] = [
         Rule::RemoveUnreachable,
         Rule::ContractIndegreeOne,
@@ -108,8 +65,7 @@ impl Rule {
         self as u8
     }
 
-    /// The rule's name in kebab case, as accepted by [`FromStr`] (for example
-    /// `"contract-indegree-one"`).
+    /// The rule's name in kebab case.
     pub fn name(self) -> &'static str {
         match self {
             Rule::RemoveUnreachable => "remove-unreachable",
@@ -141,8 +97,7 @@ pub struct ParseRuleError(pub String);
 impl FromStr for Rule {
     type Err = ParseRuleError;
 
-    /// Parses a rule from its [name](Rule::name) or its number (`"1"` to `"7"`). Underscores
-    /// are accepted in place of hyphens, and case is ignored.
+    /// Parses a rule from its [name](Rule::name) or its number (`"1"` to `"7"`).
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         let key = s.trim().to_ascii_lowercase().replace('_', "-");
         Rule::ALL
@@ -171,39 +126,24 @@ pub struct SimplifyOptions {
     pub same_gate_no_shortcut: bool,
     /// Enable rule 5, [`Rule::Factoring`].
     pub factoring: bool,
-    /// Enable rule 6, [`Rule::RemoveLoneOrLoops`]. Ignored (treated as off) when
-    /// [`allow_cycles`](Self::allow_cycles) is set.
+    /// Enable rule 6, [`Rule::RemoveLoneOrLoops`].
     pub remove_lone_or_loops: bool,
     /// Enable rule 7, [`Rule::CollectVariables`].
     pub collect_variables: bool,
-    /// Simplify for cyclic-allowed extraction (no acyclicity requirement). This disables rule 6,
-    /// which is only sound when solutions must be acyclic; all other rules are sound in both
-    /// settings.
+    /// Simplify for cyclic-allowed extraction (no acyclicity requirement).
     pub allow_cycles: bool,
-    /// The maximum number of vertices a single path search of rules 4 and 6 may visit before it
-    /// gives up. A search that gives up just does not apply the rule, so a smaller limit makes
-    /// the rules weaker but never unsound. It bounds the work per edge (rule 4) or per start
-    /// vertex (rule 6).
+    /// The maximum number of vertices one path search of rules 4 and 6 may visit.
     pub search_limit: usize,
-    /// The maximum number of rounds. [`simplify`] stops early (with
-    /// [`SimplifyStats::converged`] false) if the limit is reached; the circuit is then still
-    /// a correct simplification, just possibly not a fully simplified one.
+    /// The maximum number of rounds.
     pub max_rounds: usize,
-    /// The number of rounds in which factoring (rule 5) factors each gate at most once per
-    /// pass, as the original prototype did; in later rounds it factors each gate until it has
-    /// no group left. Interleaving factorings at the same gate with the other rules gives
-    /// smaller circuits, but needs a round per group, which is too slow for gates with
-    /// hundreds of groups. Every benchmark instance converges within 86 rounds under the
-    /// interleaved schedule, except one, which needs about 1100.
+    /// The number of rounds in which rule 5 factors each gate at most once per pass.
     pub interleaved_factoring_rounds: usize,
-    /// An optional wall-clock budget, checked before every rule pass. When it runs out,
-    /// [`simplify`] stops early as with [`max_rounds`](Self::max_rounds).
+    /// An optional wall-clock budget, checked before every rule pass.
     pub time_limit: Option<Duration>,
 }
 
 impl Default for SimplifyOptions {
-    /// All rules enabled, acyclic extraction, `search_limit` 1000, `max_rounds` 1000,
-    /// `interleaved_factoring_rounds` 100, no time limit.
+    /// All rules enabled, acyclic extraction.
     fn default() -> Self {
         Self {
             remove_unreachable: true,
@@ -251,10 +191,7 @@ impl SimplifyOptions {
         o
     }
 
-    /// Exactly the rules in a comma-separated list enabled, for example
-    /// `"remove-unreachable,contract-indegree-one"` or `"1,2,7"` (see [`Rule::from_str`]).
-    /// `"all"` enables every rule, and `"none"` or an empty string enables none. Other options
-    /// keep their defaults.
+    /// Exactly the rules in a comma-separated list of names or numbers enabled.
     pub fn from_rule_list(list: &str) -> std::result::Result<Self, ParseRuleError> {
         let list = list.trim();
         match list.to_ascii_lowercase().as_str() {
@@ -317,12 +254,9 @@ fn serialize_seconds<S: Serializer>(
 pub struct RuleStats {
     /// The rule.
     pub rule: Rule,
-    /// Number of rewrites: vertices removed (rule 1), edges contracted (rules 2 and 3), edges
-    /// deleted (rule 4), factorings (rule 5), vertices fixed to false, not counting the ones
-    /// that became false by propagation (rule 6), and variables merged away (rule 7).
+    /// Number of rewrites.
     pub applications: u64,
-    /// Net number of vertices removed by the rule (negative if it added more than it removed,
-    /// as factoring does).
+    /// Net number of vertices removed by the rule.
     pub vertices_removed: i64,
     /// Net number of edges removed by the rule (negative if it added more than it removed).
     pub edges_removed: i64,
@@ -340,20 +274,17 @@ pub struct SimplifyStats {
     pub after: CircuitStats,
     /// Number of rounds run (the last one changed nothing if [`converged`](Self::converged)).
     pub rounds: usize,
-    /// Whether simplification reached a fixpoint, rather than stopping at
-    /// [`SimplifyOptions::max_rounds`] or [`SimplifyOptions::time_limit`].
+    /// Whether simplification reached a fixpoint.
     pub converged: bool,
     /// Per-rule statistics for the enabled rules, in execution order.
     pub rules: Vec<RuleStats>,
     /// Total time, serialized as seconds.
     #[serde(rename = "seconds", serialize_with = "serialize_seconds")]
     pub time: Duration,
-    /// Treewidth upper bound of the circuit before simplification. Not computed by
-    /// [`simplify`]; left for the caller to fill in.
+    /// Treewidth upper bound of the circuit before simplification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub treewidth_before: Option<usize>,
-    /// Treewidth upper bound after simplification. Not computed by [`simplify`]; left for the
-    /// caller to fill in.
+    /// Treewidth upper bound after simplification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub treewidth_after: Option<usize>,
 }
@@ -365,20 +296,7 @@ impl SimplifyStats {
     }
 }
 
-/// Simplifies `circuit` in place with the rules enabled in `options`, then
-/// [compacts](Circuit::compact) it, so vertex ids are dense afterwards. Provenance is kept
-/// throughout: merged vertices carry the union of the provenances.
-///
-/// The minimum cost of a satisfying acyclic evaluation (or, with
-/// [`allow_cycles`](SimplifyOptions::allow_cycles), of a cyclic justification) is unchanged,
-/// and an optimal solution of the result maps back to an optimal extraction through
-/// [`Circuit::selected_nodes`] and [`crate::extract::extraction_from_nodes`]. See the
-/// [module docs](self).
-///
-/// # Errors
-/// [`Error::Unsatisfiable`] if simplification proves that no satisfying acyclic evaluation
-/// exists (rule 6 would have to fix the root to false). The circuit is then left in a
-/// consistent but partially simplified and uncompacted state.
+/// Simplifies `circuit` in place, then compacts it.
 pub fn simplify(circuit: &mut Circuit, options: &SimplifyOptions) -> Result<SimplifyStats> {
     let start = Instant::now();
     let before = circuit.stats();
@@ -459,8 +377,7 @@ fn apply_rule(
     })
 }
 
-/// Checks the provenance invariant: the [`selects`](crate::Provenance::selects) sets of
-/// distinct live variables are pairwise disjoint, and gates select nothing.
+/// Checks that live variables select disjoint e-nodes and gates select none.
 pub fn check_disjoint_selects(circuit: &Circuit) -> std::result::Result<(), String> {
     let mut seen = HashSet::new();
     for v in circuit.vertices() {

@@ -1,4 +1,4 @@
-//! Rule 4, same gate no shortcut (called `same_gate_is_tree` in the original prototype).
+//! Rule 4, same gate no shortcut.
 //!
 //! An edge `w -> u` into a gate `u` (with `w != u`) is deleted if the current circuit has another
 //! path `w -> x_1 -> ... -> x_k -> u` with `k >= 1` whose intermediate vertices `x_i` are

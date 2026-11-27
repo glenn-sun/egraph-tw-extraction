@@ -1,24 +1,4 @@
 //! Exact exhaustive solvers for tiny instances.
-//!
-//! These are reference oracles for testing, written for obvious correctness rather than speed.
-//! They refuse instances that are too large with [`Error::TooLarge`].
-//!
-//! - [`solve_egraph`] searches over extractions of an e-graph directly.
-//! - [`solve_circuit`] enumerates assignments of a circuit's variables: the minimum cost of a
-//!   valid, satisfying, acyclic evaluation (*validOPT*).
-//! - [`solve_circuit_justification`]: the minimum cost of an acyclic justification
-//!   (*justOPT*).
-//!
-//! On the circuit of an e-graph (see [`crate::convert`]) all three give the same optimum. On an
-//! arbitrary circuit (for example a simplified one) justOPT can be smaller than validOPT, and
-//! simplification preserves both only in combination (see `docs/simplification.md`).
-//!
-//! For cyclic-allowed extraction (no acyclicity requirement, as in the setting of Goharshady,
-//! Lam and Parreaux, OOPSLA 2024) there are two more:
-//!
-//! - [`solve_egraph_allow_cycles`] searches over possibly cyclic extractions;
-//! - [`solve_circuit_allow_cycles`] enumerates variable assignments and keeps the root in the
-//!   greatest fixpoint of "supported" vertices ([`greatest_supported`]).
 
 use crate::circuit::{Circuit, Gate};
 use crate::egraph::{ClassIdx, EGraph, Extraction};
@@ -35,7 +15,7 @@ pub const MAX_CIRCUIT_VARIABLES: usize = 20;
 pub struct EGraphSolution {
     /// The optimal DAG cost.
     pub cost: f64,
-    /// An optimal extraction. Its domain is exactly the e-classes reachable from the roots.
+    /// An optimal extraction.
     pub extraction: Extraction,
 }
 
@@ -48,31 +28,12 @@ pub struct CircuitSolution {
     pub evaluation: Vec<bool>,
 }
 
-/// Finds a minimum-DAG-cost acyclic extraction by exhaustive search, or `None` if there is no
-/// acyclic extraction.
-///
-/// The search enumerates every extraction whose domain is closed under children and reachable
-/// from the roots: starting from the roots, it repeatedly takes a needed e-class without a
-/// choice and branches over its e-nodes. Every acyclic extraction restricts to one of these
-/// with no larger DAG cost, so the minimum over the acyclic ones is optimal. Branches whose
-/// partial cost already reaches the best cost found are cut (costs are non-negative).
-///
-/// # Errors
-/// [`Error::TooLarge`] after [`MAX_EGRAPH_STEPS`] search steps.
+/// Finds a minimum-DAG-cost acyclic extraction by exhaustive search.
 pub fn solve_egraph(egraph: &EGraph) -> Result<Option<EGraphSolution>> {
     search_egraph(egraph, false)
 }
 
-/// Finds a minimum-DAG-cost extraction that may be cyclic. Every e-class has an e-node, so one
-/// always exists and the result is always `Some`; the `Option` mirrors [`solve_egraph`].
-///
-/// The search is that of [`solve_egraph`] without the acyclicity check: every extraction whose
-/// domain is closed under children and reachable from the roots is a candidate. The result
-/// passes [`Extraction::check_allow_cycles`], and its cost is the optimum of the cyclic-allowed
-/// extraction problem.
-///
-/// # Errors
-/// [`Error::TooLarge`] after [`MAX_EGRAPH_STEPS`] search steps.
+/// Finds a minimum-DAG-cost extraction that may be cyclic.
 pub fn solve_egraph_allow_cycles(egraph: &EGraph) -> Result<Option<EGraphSolution>> {
     search_egraph(egraph, true)
 }
@@ -142,15 +103,7 @@ impl EGraphSearch<'_> {
     }
 }
 
-/// Finds a minimum-cost valid, satisfying, acyclic evaluation of `circuit` by enumerating all
-/// assignments of its variables, or `None` if there is none.
-///
-/// For each assignment the only candidate is the least fixpoint
-/// ([`Circuit::least_fixpoint`]): any valid acyclic evaluation with those variable values equals
-/// it. The assignment is accepted if the root is true and the evaluation is acyclic.
-///
-/// # Errors
-/// [`Error::TooLarge`] if the circuit has more than [`MAX_CIRCUIT_VARIABLES`] variables.
+/// Finds a minimum-cost valid, satisfying, acyclic evaluation of `circuit` by enumeration.
 pub fn solve_circuit(circuit: &Circuit) -> Result<Option<CircuitSolution>> {
     let vars: Vec<_> = circuit.variables().collect();
     if vars.len() > MAX_CIRCUIT_VARIABLES {
@@ -185,39 +138,18 @@ pub fn solve_circuit(circuit: &Circuit) -> Result<Option<CircuitSolution>> {
     Ok(best)
 }
 
-/// An optimal solution found by [`solve_circuit_justification`] or
-/// [`solve_circuit_allow_cycles`].
+/// An optimal solution found by [`solve_circuit_justification`] or [`solve_circuit_allow_cycles`].
 #[derive(Clone, Debug)]
 pub struct FixpointSolution {
     /// The optimal cost.
     pub cost: f64,
-    /// The optimal assignment of the variables, indexed by vertex id (entries of other vertices
-    /// are false).
+    /// The optimal assignment of the variables, indexed by vertex id.
     pub variables: Vec<bool>,
-    /// The true vertices: the least fixpoint ([`solve_circuit_justification`]) or the greatest
-    /// supported set ([`solve_circuit_allow_cycles`]) of that assignment. The root is true.
+    /// The true vertices under that assignment.
     pub vertices: Vec<bool>,
 }
 
-/// Finds the minimum cost of an acyclic *justification* of `circuit` (*justOPT*), or `None` if
-/// there is none.
-///
-/// A justification is a set `J` of true vertices containing the root, in which every AND gate
-/// has all its inputs in `J` and every OR gate has a chosen *witness* input in `J`, such that
-/// the graph of these input edges (all inputs of true AND gates, the witness of each true OR
-/// gate) is acyclic. Unlike a valid evaluation, a false gate may have true inputs, and only the
-/// witness edges, not all edges between true vertices, must be acyclic.
-///
-/// For a fixed set `S` of true variables, an acyclic justification with variables in `S`
-/// exists iff the root is in the least fixpoint ([`Circuit::least_fixpoint`]) of `S`: a
-/// least-fixpoint derivation is well-founded (each vertex becomes true after the inputs that
-/// justify it), so it is an acyclic justification; conversely, the vertices of an acyclic
-/// justification can be added to the fixpoint in a topological order of its witness graph. So
-/// justOPT is the minimum cost of an `S` whose least fixpoint contains the root. This differs
-/// from [`solve_circuit`] only in not requiring the least fixpoint to be acyclic.
-///
-/// # Errors
-/// [`Error::TooLarge`] if the circuit has more than [`MAX_CIRCUIT_VARIABLES`] variables.
+/// Finds a minimum-cost acyclic justification of `circuit` by enumeration.
 pub fn solve_circuit_justification(circuit: &Circuit) -> Result<Option<FixpointSolution>> {
     min_over_assignments(circuit, |assignment| {
         let eval = circuit.least_fixpoint(assignment);
@@ -225,17 +157,7 @@ pub fn solve_circuit_justification(circuit: &Circuit) -> Result<Option<FixpointS
     })
 }
 
-/// Finds the minimum cost of a *cyclic justification* of `circuit`: a set `T` of true vertices
-/// containing the root in which every AND gate has all its inputs in `T` and every OR gate has
-/// at least one input in `T`, with no acyclicity requirement. Returns `None` if there is none.
-///
-/// For a fixed set `S` of true variables, such a `T` exists iff the root is in the greatest
-/// fixpoint of "supported" vertices ([`greatest_supported`]): the union of all such `T` (with
-/// variables in `S`) is again one, and it is the greatest fixpoint. On the circuit of an
-/// e-graph this is the optimum of cyclic-allowed extraction ([`solve_egraph_allow_cycles`]).
-///
-/// # Errors
-/// [`Error::TooLarge`] if the circuit has more than [`MAX_CIRCUIT_VARIABLES`] variables.
+/// Finds a minimum-cost justification of `circuit`, cycles allowed, by enumeration.
 pub fn solve_circuit_allow_cycles(circuit: &Circuit) -> Result<Option<FixpointSolution>> {
     min_over_assignments(circuit, |assignment| {
         let support = greatest_supported(circuit, assignment);
@@ -243,14 +165,7 @@ pub fn solve_circuit_allow_cycles(circuit: &Circuit) -> Result<Option<FixpointSo
     })
 }
 
-/// The greatest set of *supported* vertices given the variable values in `variables` (indexed
-/// by vertex id; entries of non-variables are ignored): start with every gate and every true
-/// variable, and repeatedly drop AND gates with a dropped input and OR gates all of whose inputs
-/// are dropped. An OR gate with a self-loop supports itself.
-///
-/// Every set `T` closed in the sense of [`solve_circuit_allow_cycles`] whose variables are true
-/// in `variables` is contained in the result, and the result is itself such a set (apart from
-/// containing the root).
+/// The greatest set of supported vertices given the values of the variables.
 pub fn greatest_supported(circuit: &Circuit, variables: &[bool]) -> Vec<bool> {
     let n = circuit.id_bound();
     assert_eq!(variables.len(), n, "assignment has the wrong length");

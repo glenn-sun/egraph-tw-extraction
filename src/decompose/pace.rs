@@ -1,19 +1,4 @@
 //! The PACE 2017 treewidth file formats, and a [`Decomposer`] that reads a `.td` file.
-//!
-//! These let any external tree decomposition solver be used: write the graph with
-//! [`write_gr`], run the solver on it, and read its output with [`PaceTd`] (or [`read_td`]).
-//!
-//! **Vertex numbering.** PACE numbers vertices and bags from 1. Graph vertex `v` of an
-//! [`UndirectedGraph`] (0-based) is PACE vertex `v + 1`, and bag `i` of a
-//! [`TreeDecomposition`] is PACE bag `i + 1`. For a graph built by
-//! [`UndirectedGraph::from_circuit`], PACE vertex `v + 1` is therefore circuit vertex
-//! `VertexId(v)`. The readers and writers here do the conversion.
-//!
-//! Formats (lines starting with `c` are comments and are skipped, as are blank lines):
-//!
-//! - `.gr`: a header `p tw <vertices> <edges>`, then one line `<u> <v>` per edge.
-//! - `.td`: a header `s td <bags> <max bag size> <vertices>`, then one line
-//!   `b <bag> <vertex>...` per bag, then one line `<bag> <bag>` per tree edge.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -23,9 +8,6 @@ use super::{DecomposeError, Decomposer, TreeDecomposition, UndirectedGraph};
 use crate::error::Result;
 
 /// Writes `graph` in PACE `.gr` format.
-///
-/// # Errors
-/// Any error of `out`.
 pub fn write_gr(graph: &UndirectedGraph, mut out: impl Write) -> io::Result<()> {
     let mut out = io::BufWriter::new(&mut out);
     writeln!(out, "p tw {} {}", graph.num_vertices(), graph.num_edges())?;
@@ -36,9 +18,6 @@ pub fn write_gr(graph: &UndirectedGraph, mut out: impl Write) -> io::Result<()> 
 }
 
 /// Writes `td`, a decomposition of a graph with `num_vertices` vertices, in PACE `.td` format.
-///
-/// # Errors
-/// Any error of `out`.
 pub fn write_td(
     td: &TreeDecomposition,
     num_vertices: usize,
@@ -66,10 +45,6 @@ pub fn write_td(
 }
 
 /// Reads a graph in PACE `.gr` format.
-///
-/// # Errors
-/// [`DecomposeError::Pace`] for malformed input (missing or repeated header, wrong number of
-/// edges, out-of-range or non-numeric vertices), or an I/O error.
 pub fn read_gr(input: impl Read) -> Result<UndirectedGraph> {
     let mut header: Option<(usize, usize)> = None;
     let mut edges = Vec::new();
@@ -128,14 +103,7 @@ pub fn read_gr(input: impl Read) -> Result<UndirectedGraph> {
     Ok(UndirectedGraph::new(n, edges)?)
 }
 
-/// Reads a tree decomposition in PACE `.td` format. Returns the decomposition and the vertex
-/// count from the header. The result is *not* validated against any graph; use
-/// [`TreeDecomposition::validate`] (or [`PaceTd`], which does).
-///
-/// # Errors
-/// [`DecomposeError::Pace`] for malformed input (missing header, bags missing, repeated or out
-/// of range, a maximum bag size that does not match the bags, out-of-range vertices, non-numeric
-/// tokens), or an I/O error.
+/// Reads a tree decomposition in PACE `.td` format.
 pub fn read_td(input: impl Read) -> Result<(TreeDecomposition, usize)> {
     let mut header: Option<(usize, usize, usize)> = None;
     let mut bags: Vec<Option<Vec<u32>>> = Vec::new();
@@ -215,14 +183,7 @@ pub fn read_td(input: impl Read) -> Result<(TreeDecomposition, usize)> {
     Ok((td, n))
 }
 
-/// A [`Decomposer`] that reads a tree decomposition from a PACE `.td` file, for example one
-/// written by an external solver run on the output of [`write_gr`].
-///
-/// The decomposition is checked against the graph: the vertex count in the file must match,
-/// and the result must pass [`TreeDecomposition::validate`]. Two harmless repairs are made
-/// first, as for every backend: a forest of bags (as some solvers produce for disconnected
-/// graphs) is linked into a tree, and a vertex without edges that is in no bag gets a bag of
-/// its own.
+/// A [`Decomposer`] that reads a tree decomposition from a PACE `.td` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaceTd {
     /// The `.td` file to read.

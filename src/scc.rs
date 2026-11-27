@@ -1,15 +1,4 @@
 //! Strongly connected components of a circuit.
-//!
-//! Two notions are used and named separately:
-//!
-//! - a vertex is **in a nontrivial SCC** ([`Sccs::in_nontrivial_scc`]) if its strongly
-//!   connected component (SCC) has at least two vertices;
-//! - a vertex is **on a cycle** ([`Sccs::on_cycle`]) if it lies on a directed cycle: it is in a
-//!   nontrivial SCC, or it has a self-loop.
-//!
-//! Any path between two vertices of one SCC stays inside that SCC, so the DP only tracks
-//! reachability between vertices of the same nontrivial SCC, along edges inside it; self-loops
-//! are handled by a separate flag (`docs/dp.md` §2.4).
 
 use crate::circuit::{Circuit, VertexId};
 
@@ -38,18 +27,13 @@ pub struct SccStats {
     pub largest: usize,
     /// Number of vertices in nontrivial SCCs.
     pub vertices_in_nontrivial: usize,
-    /// Number of vertices on a directed cycle: those in nontrivial SCCs plus the self-loop
-    /// singletons.
+    /// Number of vertices on a directed cycle.
     pub vertices_on_cycles: usize,
 }
 
 const NONE: u32 = u32::MAX;
 
 /// The strongly connected components of a circuit's live vertices.
-///
-/// Components are numbered in the order Tarjan's algorithm completes them, which is a reverse
-/// topological order of the condensation: for every edge `u -> v` between different
-/// components, `component(u) > component(v)`.
 #[derive(Clone, Debug)]
 pub struct Sccs {
     component: Vec<u32>,
@@ -159,22 +143,19 @@ impl Sccs {
         self.size(c) > 1
     }
 
-    /// Whether SCC `c` contains a directed cycle: it is nontrivial, or its single vertex has a
-    /// self-loop.
+    /// Whether SCC `c` contains a directed cycle.
     #[inline]
     pub fn contains_cycle(&self, c: SccId) -> bool {
         self.is_nontrivial(c) || self.self_loop[c.index()]
     }
 
-    /// Whether the live vertex `v` is in a nontrivial SCC (at least two vertices). A self-loop
-    /// alone does not count; see [`on_cycle`](Self::on_cycle).
+    /// Whether the live vertex `v` is in a nontrivial SCC (at least two vertices).
     #[inline]
     pub fn in_nontrivial_scc(&self, v: VertexId) -> bool {
         self.is_nontrivial(self.component(v))
     }
 
-    /// Whether the live vertex `v` lies on a directed cycle: it is in a nontrivial SCC, or it
-    /// has a self-loop.
+    /// Whether the live vertex `v` lies on a directed cycle.
     #[inline]
     pub fn on_cycle(&self, v: VertexId) -> bool {
         self.contains_cycle(self.component(v))

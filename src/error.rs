@@ -60,8 +60,7 @@ pub enum Error {
     #[error("no acyclic extraction exists")]
     Unsatisfiable,
 
-    /// An internal consistency check failed: the inputs of a step do not belong together, or
-    /// a result failed its independent check. This indicates a bug.
+    /// An internal consistency check failed.
     #[error("internal error: {0}")]
     Internal(String),
 
@@ -73,8 +72,7 @@ pub enum Error {
     #[error(transparent)]
     Decompose(#[from] crate::decompose::DecomposeError),
 
-    /// A tree decomposition is too wide for the dynamic program, which stores subsets of a bag
-    /// as 64-bit masks (one bit per colour), so it accepts bags of at most 64 vertices.
+    /// A tree decomposition is too wide for the dynamic program.
     #[error(
         "tree decomposition of width {width} is too wide (the maximum supported width is {max_width})"
     )]
@@ -87,8 +85,6 @@ pub enum Error {
 }
 
 /// Reasons why an extraction fails [`Extraction::check`](crate::Extraction::check).
-///
-/// E-classes and e-nodes are reported by their original string ids.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CheckError {
     /// A root e-class has no chosen e-node.

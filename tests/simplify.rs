@@ -5,7 +5,7 @@
 //!   extraction read back through provenance is valid and optimal. The same holds for
 //!   cyclic-allowed extraction (`allow_cycles`).
 //! - On random general circuits (not from e-graphs, so validOPT and justOPT can differ): every
-//!   rule on its own satisfies the two obligations of `docs/simplification.md`, down
+//!   rule on its own satisfies two obligations, down
 //!   (validOPT does not increase) and up (an optimal justification of the result lifts to the
 //!   input through provenance).
 //!

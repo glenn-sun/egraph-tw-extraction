@@ -95,3 +95,37 @@ fn egraph_json_round_trip() {
         }
     }
 }
+
+#[test]
+fn acyclic_optimum_differs_from_cyclic_optimum() {
+    let json = r#"{
+        "nodes": {
+            "x":   { "op": "x",  "children": [],             "eclass": "x",   "cost": 1 },
+            "shr": { "op": ">>", "children": ["shl", "one"], "eclass": "x",   "cost": 0 },
+            "mul": { "op": "*",  "children": ["x", "two"],   "eclass": "r",   "cost": 4 },
+            "shl": { "op": "<<", "children": ["x", "one"],   "eclass": "r",   "cost": 1 },
+            "two": { "op": "2",  "children": [],             "eclass": "two", "cost": 1 },
+            "one": { "op": "1",  "children": [],             "eclass": "one", "cost": 1 }
+        },
+        "root_eclasses": ["r"]
+    }"#;
+    let egraph = EGraph::from_json_str(json).unwrap();
+
+    let solution = solve(&egraph, &SolveOptions::default()).unwrap();
+    assert_eq!(solution.status, Status::Optimal);
+    assert_eq!(solution.dag_cost, Some(3.0));
+    let extraction = solution.extraction.as_ref().unwrap();
+    let chosen = |class: &str| {
+        let class = egraph.find_class(class).unwrap();
+        egraph.node_id(extraction.get(class).unwrap())
+    };
+    assert_eq!(chosen("r"), "shl");
+    assert_eq!(chosen("x"), "x");
+
+    let options = SolveOptions {
+        allow_cycles: true,
+        ..SolveOptions::default()
+    };
+    let cyclic = solve(&egraph, &options).unwrap();
+    assert_eq!(cyclic.dag_cost, Some(2.0));
+}

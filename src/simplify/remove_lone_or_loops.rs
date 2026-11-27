@@ -8,12 +8,10 @@
 //!   vertices other than `c` are all AND gates: if `v` is true, its input `y_m` is true, and so
 //!   on back to `y_1` and its input `c`, so the whole cycle is true.
 //!
-//! The preprint's rule is (b) with `c` an OR gate ("a cycle with a single OR"); (b) also allows
-//! `c` to be an AND gate (an all-AND cycle) and (a) adds self-loops. Such a `v` is *fixed to
-//! false*: it is removed together with everything that becomes false with it (AND gates with a
-//! false input, OR gates with only false inputs), while OR gates with other inputs just lose the
-//! edge. Deleting only `v` (as the original prototype did) is unsound when `v` has an AND
-//! output: that AND gate would lose a constant-false input.
+//! Such a `v` is *fixed to false*: it is removed together with everything that becomes false
+//! with it (AND gates with a false input, OR gates with only false inputs), while OR gates with
+//! other inputs just lose the edge. Deleting only `v` is unsound when `v` has an AND output:
+//! that AND gate would lose a constant-false input.
 //!
 //! The search for (b) runs from every gate `c` in a cyclic strongly connected component, with
 //! a breadth-first search forward from `c` through AND gates of the same component that visits

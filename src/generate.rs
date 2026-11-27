@@ -1,11 +1,4 @@
 //! Seeded random generation of small e-graphs, for testing.
-//!
-//! E-classes are numbered `0..num_classes`. By default an e-node's children are drawn from
-//! e-classes with smaller numbers, which keeps the e-graph acyclic; the knobs in
-//! [`GeneratorConfig`] add back edges (cycles), self-loops, shared subterms and zero costs.
-//! Costs are small integers, so sums of costs are exact in `f64` and solvers can be compared
-//! with `==`. Generation is deterministic for a given configuration and seed (it uses ChaCha8,
-//! whose output is stable across platforms and versions).
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -21,13 +14,11 @@ pub struct GeneratorConfig {
     pub max_nodes_per_class: usize,
     /// Each e-node gets between 0 and this many children (before deduplication).
     pub max_children: usize,
-    /// Probability that a child is drawn from all e-classes rather than from those with smaller
-    /// numbers, creating cycles.
+    /// Probability that a child may be any e-class, creating cycles.
     pub cycle_probability: f64,
     /// Probability that a child is the e-node's own e-class.
     pub self_loop_probability: f64,
-    /// Probability that a child reuses an e-class already used as a child, creating shared
-    /// subterms.
+    /// Probability that a child reuses an e-class already used as a child.
     pub sharing_probability: f64,
     /// Number of root e-classes (at least 1, at most `num_classes`).
     pub num_roots: usize,
@@ -35,8 +26,7 @@ pub struct GeneratorConfig {
     pub zero_cost_probability: f64,
     /// Non-zero costs are drawn uniformly from `1..=max_cost` (at least 1).
     pub max_cost: u32,
-    /// If set, the first e-node of every e-class only has children with smaller numbers, so an
-    /// acyclic extraction always exists.
+    /// Make the first e-node of every e-class acyclic, so an acyclic extraction exists.
     pub guarantee_satisfiable: bool,
 }
 
@@ -58,8 +48,7 @@ impl Default for GeneratorConfig {
 }
 
 impl GeneratorConfig {
-    /// A configuration with every knob drawn at random from a range suitable for exhaustive
-    /// testing (at most `max_classes` e-classes), from the given seed.
+    /// A random configuration with at most `max_classes` e-classes.
     pub fn random(seed: u64, max_classes: usize) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let num_classes = rng.random_range(1..=max_classes.max(1));
@@ -79,12 +68,6 @@ impl GeneratorConfig {
 }
 
 /// Generates a random e-graph from `config` and `seed`.
-///
-/// E-node ids are `n0, n1, ...` and e-class ids `c0, c1, ...`. A child e-class is referenced
-/// through a random e-node of it.
-///
-/// # Panics
-/// If the configuration violates the bounds documented on [`GeneratorConfig`].
 pub fn random_egraph(config: &GeneratorConfig, seed: u64) -> EGraph {
     let k = config.num_classes;
     assert!(k >= 1, "need at least one e-class");

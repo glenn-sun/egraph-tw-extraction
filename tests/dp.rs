@@ -13,8 +13,8 @@
 //! - On random general circuits, raw and simplified: [`dp::solve`] gives the minimum cost of
 //!   a relaxed evaluation, computed by enumerating all sets of vertices, for many random nice
 //!   tree decomposition shapes, in every acyclicity mode.
-//! - The order state's tables against the reach state's, bag by bag (`docs/dp-order.md`
-//!   §1.3), and the two modes against each other on the fixtures.
+//! - The order state's tables against the reach state's, bag by bag, and the two modes against each
+//!   other on the fixtures.
 //! - Determinism, limits (deadline, memory cap, width) and the fixtures.
 //!
 //! The default sweeps run a few thousand cases; larger sweeps are `#[ignore]`d.
@@ -310,7 +310,7 @@ fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
                         reachability,
                         prune,
                         // Order tables can be far larger than reach tables on the wide random
-                        // decompositions (`docs/dp-order.md` §6.2): cap them.
+                        // decompositions: cap them.
                         memory_limit: if order {
                             Some(ORDER_SWEEP_MEMORY)
                         } else {
@@ -467,9 +467,9 @@ fn random_circuit(rng: &mut ChaCha8Rng) -> Circuit {
     c
 }
 
-/// The minimum cost of a relaxed evaluation of `c` (`docs/dp.md` §1.2), by enumerating every
-/// set of vertices that contains the root: AND gates in the set need all inputs in it, OR
-/// gates some input, and (unless `allow_cycles`) the set must induce an acyclic subgraph.
+/// The minimum cost of a relaxed evaluation of `c`, by enumerating every set of vertices that
+/// contains the root: AND gates in the set need all inputs in it, OR gates some input, and (unless
+/// `allow_cycles`) the set must induce an acyclic subgraph.
 fn relaxed_optimum(c: &Circuit, allow_cycles: bool) -> Option<f64> {
     let others: Vec<VertexId> = c.vertices().filter(|&v| v != c.root()).collect();
     assert!(others.len() <= 16, "too many vertices for enumeration");
@@ -664,8 +664,8 @@ fn permutations(items: &[u32]) -> Vec<Vec<u32>> {
     out
 }
 
-/// The order rows (`docs/dp-order.md` §2.2) of the chains `chains` (colours, first to last;
-/// one chain per SCC), over `owners`, the union of the chains.
+/// The order rows of the chains `chains` (colours, first to last; one chain per SCC), over
+/// `owners`, the union of the chains.
 fn order_rows(chains: &[Vec<u32>], owners: u64) -> Vec<u64> {
     let mut row_of = [0u64; 64];
     for chain in chains {
@@ -696,11 +696,10 @@ fn min_below(reach: &[&dp::TableEntry], pi: &[u64]) -> Option<f64> {
         .min_by(f64::total_cmp)
 }
 
-/// Checks the identity of `docs/dp-order.md` §1.3 at every bag: the order table's entry for
-/// `(A, K, π)` costs exactly the minimum over the reach table's entries `(A, K, R)` with
-/// `R ⊆ π`, and is absent iff there are none. Also checks that every order key encodes one
-/// linear order per SCC, that the root outcomes agree, and `DpStats::bag_states`. Returns the
-/// number of order entries checked.
+/// Checks at every bag that the order table's entry for `(A, K, π)` costs exactly the minimum
+/// over the reach table's entries `(A, K, R)` with `R ⊆ π`, and is absent iff there are none.
+/// Also checks that every order key encodes one linear order per SCC, that the root outcomes
+/// agree, and `DpStats::bag_states`. Returns the number of order entries checked.
 fn check_order_tables(c: &Circuit, td_seed: u64, bound: Option<f64>, ctx: &str) -> usize {
     use std::collections::HashMap;
     let graph = UndirectedGraph::from_circuit(c).unwrap();

@@ -131,3 +131,13 @@ fn missing_file_is_an_io_error() {
         Err(Error::Io(_))
     ));
 }
+
+#[test]
+fn builder_builds_an_egraph() {
+    let mut b = EGraphBuilder::new();
+    b.add_node("x", "x", "X", 1.0, Vec::<String>::new());
+    b.add_node("f", "f", "F", 2.0, ["x", "x"]);
+    b.add_root("F");
+    let egraph = b.build().unwrap();
+    assert_eq!(egraph.num_classes(), 2);
+}

@@ -1,22 +1,4 @@
 //! Greedy elimination orders (min-fill, min-degree) and cheap treewidth lower bounds.
-//!
-//! Eliminating a vertex `v` turns its current neighbourhood into a clique and deletes `v`. Any
-//! elimination order gives a tree decomposition: the bag of `v` is `v` plus its neighbours at
-//! the moment it is eliminated, and the bag of `v` hangs below the bag of the neighbour that is
-//! eliminated next. Its width is the largest such neighbourhood. The greedy heuristics pick the
-//! next vertex by the fewest fill edges (*min-fill*, ties by degree) or the smallest degree
-//! (*min-degree*), ties by the smallest id, so they are deterministic.
-//!
-//! [`Elimination::try_decompose`] can stop early: at a width cap (when the next vertex would
-//! have more neighbours than the cap) or a work cap (counted in adjacency entries touched).
-//! The solver's fast path uses both, so the heuristic stays cheap even on graphs with 10^5
-//! vertices; as a [`Decomposer`] it runs without caps.
-//!
-//! [`lower_bound`] gives a treewidth lower bound: the larger of the degeneracy and the
-//! *contraction degeneracy* bound of the min-d heuristic (repeatedly contract a vertex of
-//! minimum degree into its neighbour of minimum degree; every graph seen is a minor, whose
-//! minimum degree bounds the treewidth from below). When a decomposition meets the bound it
-//! is optimal.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -33,15 +15,14 @@ pub enum EliminationHeuristic {
     MinDegree,
 }
 
-/// A tree decomposition from a greedy elimination order (see the [module docs](self)).
+/// A tree decomposition from a greedy elimination order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Elimination {
     /// How the next vertex is chosen.
     pub heuristic: EliminationHeuristic,
     /// Stop (and give no decomposition) as soon as the width would exceed this.
     pub max_width: usize,
-    /// Stop (and give no decomposition) once more than this many adjacency entries have been
-    /// touched.
+    /// Give up after touching this many adjacency entries.
     pub max_work: u64,
 }
 
@@ -73,11 +54,7 @@ impl Elimination {
         }
     }
 
-    /// The decomposition of the heuristic's elimination order, or `None` if it stopped at the
-    /// width or work cap. The result is completed and validated like every backend's.
-    ///
-    /// # Errors
-    /// Only if the decomposition fails validation, which indicates a bug.
+    /// The decomposition of the heuristic's elimination order, or `None` at the width or work cap.
     pub fn try_decompose(&self, graph: &UndirectedGraph) -> Result<Option<TreeDecomposition>> {
         let Some(order) = self.order(graph) else {
             return Ok(None);
@@ -312,15 +289,12 @@ impl WorkGraph {
     }
 }
 
-/// A lower bound on the treewidth of `graph`: the larger of its degeneracy and the min-d
-/// contraction bound (see the [module docs](self)). The contraction bound stops once it has
-/// touched `max_work` adjacency entries; what it found until then is still a lower bound.
+/// A lower bound on the treewidth of `graph`.
 pub fn lower_bound(graph: &UndirectedGraph, max_work: u64) -> usize {
     degeneracy(graph).max(contraction_bound(graph, max_work))
 }
 
-/// The degeneracy: the largest minimum degree of a subgraph, by repeatedly deleting a vertex
-/// of minimum degree (bucket queue, linear time).
+/// The degeneracy of `graph`.
 pub fn degeneracy(graph: &UndirectedGraph) -> usize {
     let n = graph.num_vertices();
     if n == 0 {

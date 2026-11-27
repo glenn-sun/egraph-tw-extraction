@@ -1,17 +1,4 @@
 //! Conversion of an e-graph into a circuit.
-//!
-//! This is the construction of Appendix A of *E-Graphs as Circuits, and Optimal Extraction via
-//! Treewidth* (Sun, Zhang, Ni, 2024), plus a root AND gate:
-//!
-//! - each e-class `C` becomes an OR gate `∨_C`;
-//! - each e-node `n` becomes an AND gate `∧_n` together with a fresh variable `x_n` of cost
-//!   `cost(n)`, with an edge `x_n -> ∧_n`;
-//! - edges are flipped relative to the e-graph: `∧_n -> ∨_C` for the e-class `C` of `n`, and
-//!   `∨_D -> ∧_n` for every child e-class `D` of `n`;
-//! - the root AND gate has an input `∨_R` for every root e-class `R`.
-//!
-//! Satisfying acyclic evaluations of the circuit correspond to acyclic extractions of the
-//! e-graph with the same cost (minimal ones correspond bijectively).
 
 use crate::circuit::{Circuit, Gate, Provenance, VertexId};
 use crate::egraph::{ClassIdx, EGraph, Extraction, NodeIdx};
@@ -31,9 +18,6 @@ pub struct Conversion {
 
 impl Conversion {
     /// Converts `egraph` into a circuit.
-    ///
-    /// Vertex ids are assigned in a fixed order: the root, then the OR gates in e-class order,
-    /// then for each e-node in order its variable and its AND gate.
     pub fn new(egraph: &EGraph) -> Self {
         let mut circuit = Circuit::new();
         let class_or: Vec<VertexId> = egraph
@@ -82,12 +66,7 @@ impl Conversion {
         self.node_var[n.index()]
     }
 
-    /// The evaluation corresponding to an extraction (restricted to the e-classes reachable
-    /// from the roots): `x_n` and `∧_n` are true iff `n` is chosen, `∨_C` is true iff `C` is in
-    /// the domain, and the root is true iff every root e-class is.
-    ///
-    /// For an extraction that passes [`Extraction::check`] this is a valid, satisfying, acyclic
-    /// evaluation with cost equal to [`Extraction::dag_cost`].
+    /// The evaluation corresponding to an extraction.
     pub fn evaluation_of(&self, egraph: &EGraph, extraction: &Extraction) -> Vec<bool> {
         let mut eval = vec![false; self.circuit.id_bound()];
         for c in extraction.reachable_classes(egraph) {

@@ -1,4 +1,4 @@
-//! Rule 5, factoring (called `distributivity` in the original prototype).
+//! Rule 5, factoring.
 //!
 //! Let `u` be an AND gate with inputs `v_1, ..., v_k` (`k >= 2`) that are OR gates whose only
 //! output is `u` and that share an input `w`. Then
@@ -17,11 +17,9 @@
 //! Scheduling: one pass is a single sweep over the gates that exist at its start; the fresh
 //! gates `a` and `b` are only considered in the next round, after the contraction rules have
 //! run. In the first [`SimplifyOptions::interleaved_factoring_rounds`] rounds (100 by default)
-//! each gate is factored at most once per pass, as in the original prototype: the other rules
-//! then run between two factorings at the same gate, which gives smaller circuits on the
-//! benchmarks. In later rounds each gate is factored until it has no group left. Otherwise a
-//! gate with `g` disjoint groups would need `g` rounds, and simplification of `egg/lambda_fib`
-//! with cycles allowed, which has gates with hundreds of groups, ran into the round limit.
+//! each gate is factored at most once per pass, so the other rules run between two factorings
+//! at the same gate. In later rounds each gate is factored until it has no group left, so a
+//! gate with `g` disjoint groups does not need `g` rounds.
 //!
 //! Repeating at the same gate cannot involve a fresh gate: the new `b` has inputs `w` and `a`,
 //! every factorable input of `u` with input `w` was in the group, and `a`'s only output is `b`.

@@ -1,24 +1,4 @@
 //! Cyclic monotone circuits.
-//!
-//! A [`Circuit`] is a directed graph whose vertices are variables (inputs with a non-negative
-//! cost), AND gates and OR gates, with one designated root AND gate. Edges point in the
-//! direction of data flow: an edge `u -> v` makes `u` an input of `v`. The graph may contain
-//! cycles, including self-loops, but no parallel edges.
-//!
-//! An *evaluation* assigns a boolean to every vertex; it is represented as a `&[bool]` indexed by
-//! [`VertexId::index`], of length [`Circuit::id_bound`] (entries of removed vertices are
-//! ignored). It is *valid* if every gate's value is its gate function applied to its inputs (an
-//! AND of no inputs is true, an OR of no inputs is false), *satisfying* if the root is true, and
-//! *acyclic* if the subgraph induced by the true vertices has no directed cycle (a self-loop
-//! counts as a cycle). Its cost is the sum of the costs of the true variables.
-//!
-//! The circuit supports the mutations a simplifier needs (adding and removing vertices and
-//! edges, merging vertices, fixing a vertex to false), and removed vertices are kept as
-//! tombstones until [`Circuit::compact`] renumbers the live ones. Every vertex carries a
-//! [`Provenance`] describing which vertices of the original circuit (as built by
-//! [`crate::convert`]) it stands for.
-//!
-//! Adjacency lists are sorted vectors, so all iteration orders are deterministic.
 
 use std::fmt;
 
@@ -46,7 +26,7 @@ impl fmt::Display for VertexId {
 /// The kind of a circuit vertex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Gate {
-    /// An input with a cost. Variables never have inputs.
+    /// An input with a cost.
     Variable,
     /// An AND gate.
     And,
@@ -55,14 +35,6 @@ pub enum Gate {
 }
 
 /// The original vertices a circuit vertex stands for.
-///
-/// The conversion from an e-graph creates, for each e-node `n`, a variable `x_n` and an AND gate
-/// `∧_n`, and for each e-class `C` an OR gate `∨_C`. Simplification merges vertices whose values
-/// agree in every relevant evaluation, and the merged vertex records the union of the
-/// provenances. In particular, a variable's [`selects`](Self::selects) is the set of e-nodes it
-/// selects when true, and its cost is the sum of their costs.
-///
-/// All lists are sorted and free of duplicates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Provenance {
     selects: Vec<NodeIdx>,
@@ -71,8 +43,7 @@ pub struct Provenance {
 }
 
 impl Provenance {
-    /// Provenance of a vertex that stands for no original vertex (such as the root, or a gate
-    /// introduced by a rewrite).
+    /// Provenance of a vertex that stands for no original vertex.
     pub fn none() -> Self {
         Self::default()
     }
@@ -101,8 +72,7 @@ impl Provenance {
         }
     }
 
-    /// The e-nodes `n` whose variables `x_n` this vertex stands for: the e-nodes selected when
-    /// the vertex is true. Non-empty only for variables.
+    /// The e-nodes selected when this vertex is true.
     pub fn selects(&self) -> &[NodeIdx] {
         &self.selects
     }
@@ -203,7 +173,7 @@ impl fmt::Display for CircuitStats {
     }
 }
 
-/// A cyclic monotone circuit with a root AND gate. See the [module docs](self).
+/// A cyclic monotone circuit with a root AND gate.
 #[derive(Clone, Debug)]
 pub struct Circuit {
     vertices: Vec<VertexData>,
@@ -255,9 +225,6 @@ impl Circuit {
     }
 
     /// Adds an AND or OR gate with no edges.
-    ///
-    /// # Panics
-    /// If `gate` is [`Gate::Variable`]; use [`add_variable`](Self::add_variable).
     pub fn add_gate(&mut self, gate: Gate, provenance: Provenance) -> VertexId {
         assert_ne!(gate, Gate::Variable, "use add_variable for variables");
         self.push(gate, 0.0, provenance)
@@ -269,8 +236,7 @@ impl Circuit {
         self.root
     }
 
-    /// One more than the largest vertex id ever allocated (live or removed). Use this to size
-    /// vectors indexed by [`VertexId::index`], such as evaluations.
+    /// One more than the largest vertex id ever allocated (live or removed).
     #[inline]
     pub fn id_bound(&self) -> usize {
         self.vertices.len()
@@ -328,14 +294,13 @@ impl Circuit {
         self.data(v).cost
     }
 
-    /// The inputs of `v` (sources of edges into `v`), sorted. Contains `v` if it has a self-loop.
+    /// The inputs of `v` (sources of edges into `v`), sorted.
     #[inline]
     pub fn inputs(&self, v: VertexId) -> &[VertexId] {
         &self.data(v).inputs
     }
 
-    /// The outputs of `v` (targets of edges out of `v`), sorted. Contains `v` if it has a
-    /// self-loop.
+    /// The outputs of `v` (targets of edges out of `v`), sorted.
     #[inline]
     pub fn outputs(&self, v: VertexId) -> &[VertexId] {
         &self.data(v).outputs
@@ -357,10 +322,7 @@ impl Circuit {
         self.has_edge(v, v)
     }
 
-    /// Adds the edge `u -> v` (`u == v` gives a self-loop). Returns whether it was new.
-    ///
-    /// # Panics
-    /// In debug builds, if either vertex has been removed.
+    /// Adds the edge `u -> v` (`u == v` gives a self-loop).
     pub fn add_edge(&mut self, u: VertexId, v: VertexId) -> bool {
         debug_assert!(self.is_alive(u) && self.is_alive(v));
         if insert_sorted(&mut self.vertices[u.index()].outputs, v) {
@@ -372,7 +334,7 @@ impl Circuit {
         }
     }
 
-    /// Removes the edge `u -> v`. Returns whether it existed.
+    /// Removes the edge `u -> v`.
     pub fn remove_edge(&mut self, u: VertexId, v: VertexId) -> bool {
         if remove_sorted(&mut self.vertices[u.index()].outputs, v) {
             remove_sorted(&mut self.vertices[v.index()].inputs, u);
@@ -383,10 +345,7 @@ impl Circuit {
         }
     }
 
-    /// Removes `v` and all its edges. Its id is not reused.
-    ///
-    /// # Panics
-    /// If `v` is the root or has already been removed.
+    /// Removes `v` and all its edges.
     pub fn remove_vertex(&mut self, v: VertexId) {
         assert_ne!(v, self.root, "the root cannot be removed");
         assert!(self.is_alive(v), "{v} has already been removed");
@@ -409,17 +368,7 @@ impl Circuit {
         self.num_alive -= 1;
     }
 
-    /// Merges `gone` into `keep`: every edge incident to `gone` is redirected to `keep`, and
-    /// `gone` is removed. An edge between the two (in either direction), or a self-loop on
-    /// `gone`, becomes a self-loop on `keep`; parallel edges collapse. `keep` keeps its gate
-    /// type, gains `gone`'s provenance, and, if both are variables, gains `gone`'s cost.
-    ///
-    /// Use [`contract_edge`](Self::contract_edge) to merge along an edge without creating a
-    /// self-loop from that edge.
-    ///
-    /// # Panics
-    /// If `keep == gone`, either has been removed, `gone` is the root, or `gone` is a variable
-    /// but `keep` is not.
+    /// Merges `gone` into `keep`, redirecting its edges.
     pub fn merge_vertex(&mut self, keep: VertexId, gone: VertexId) {
         assert_ne!(keep, gone, "cannot merge a vertex into itself");
         assert!(self.is_alive(keep) && self.is_alive(gone));
@@ -466,12 +415,7 @@ impl Circuit {
         }
     }
 
-    /// Contracts the edge `from -> to`: removes that edge, then merges the endpoint that is not
-    /// `keep` into `keep` (see [`merge_vertex`](Self::merge_vertex)). A reverse edge
-    /// `to -> from`, if present, becomes a self-loop on `keep`.
-    ///
-    /// # Panics
-    /// If the edge does not exist, `keep` is not one of its endpoints, or the merge panics.
+    /// Contracts the edge `from -> to` into `keep`.
     pub fn contract_edge(&mut self, from: VertexId, to: VertexId, keep: VertexId) {
         assert_ne!(from, to, "cannot contract a self-loop");
         assert!(keep == from || keep == to, "keep must be an endpoint");
@@ -483,15 +427,7 @@ impl Circuit {
         self.merge_vertex(keep, gone);
     }
 
-    /// Fixes `v` to the constant false and propagates: AND gates with a false input become
-    /// false, as do OR gates all of whose inputs are false; every vertex found false is removed
-    /// (so other OR gates simply lose those inputs). Returns the removed vertices, sorted.
-    ///
-    /// The caller is responsible for `v` being false in every evaluation of interest (for
-    /// example, in every valid acyclic evaluation).
-    ///
-    /// # Errors
-    /// [`Error::Unsatisfiable`] if the root would become false. The circuit is then unchanged.
+    /// Fixes `v` to false, propagates, and removes every vertex found false.
     pub fn fix_false(&mut self, v: VertexId) -> Result<Vec<VertexId>> {
         assert!(self.is_alive(v), "{v} has been removed");
         let mut is_false = vec![false; self.id_bound()];
@@ -527,10 +463,7 @@ impl Circuit {
         Ok(found)
     }
 
-    /// Removes the tombstones of removed vertices and renumbers the live vertices densely,
-    /// preserving their relative order (so the root, which is never removed, keeps the
-    /// smallest id among the live vertices). Returns the map from old ids to new ids (`None`
-    /// for removed vertices). Provenance moves with each vertex.
+    /// Renumbers the live vertices densely, preserving their order.
     pub fn compact(&mut self) -> Vec<Option<VertexId>> {
         let mut map = vec![None; self.id_bound()];
         let mut next = 0u32;
@@ -578,8 +511,7 @@ impl Circuit {
         s
     }
 
-    /// The edges of the underlying undirected simple graph: each pair `(a, b)` with `a < b` that
-    /// is joined by an edge in at least one direction, exactly once. Self-loops are skipped.
+    /// The edges `(a, b)`, `a < b`, of the underlying undirected simple graph.
     pub fn undirected_edges(&self) -> impl Iterator<Item = (VertexId, VertexId)> + '_ {
         self.vertices().flat_map(move |u| {
             self.outputs(u).iter().filter_map(move |&w| {
@@ -592,9 +524,7 @@ impl Circuit {
         })
     }
 
-    /// Checks internal invariants: sorted, symmetric adjacency between live vertices; variables
-    /// have no inputs and a finite non-negative cost, gates have cost 0; the root is a live AND
-    /// gate with no outputs; and the cached counts are right. Cheap enough for debug assertions.
+    /// Checks internal invariants.
     pub fn validate(&self) -> std::result::Result<(), String> {
         let mut edges = 0;
         let mut alive = 0;
@@ -660,13 +590,7 @@ impl Circuit {
         Ok(())
     }
 
-    /// The least valid evaluation in which the variables have the values in `variables`
-    /// (indexed by vertex id; entries of non-variables are ignored).
-    ///
-    /// Gates are evaluated monotonically from all-false to the least fixpoint. If any valid
-    /// acyclic evaluation agrees with `variables` on the variables, it is this one: every valid
-    /// evaluation is a fixpoint above the least one, and an acyclic evaluation is determined by
-    /// its variables (by induction along a topological order of its true vertices).
+    /// The least valid evaluation with the given variable values.
     pub fn least_fixpoint(&self, variables: &[bool]) -> Vec<bool> {
         let n = self.id_bound();
         assert_eq!(variables.len(), n, "evaluation has the wrong length");
@@ -711,7 +635,7 @@ impl Circuit {
         value
     }
 
-    /// Whether `eval` is a valid evaluation (see the [module docs](self)).
+    /// Whether `eval` is a valid evaluation.
     pub fn is_valid_evaluation(&self, eval: &[bool]) -> bool {
         assert_eq!(
             eval.len(),
@@ -728,8 +652,7 @@ impl Circuit {
         })
     }
 
-    /// Whether the subgraph induced by the true vertices of `eval` is acyclic (self-loops count
-    /// as cycles).
+    /// Whether the true vertices of `eval` induce an acyclic subgraph.
     pub fn is_acyclic_evaluation(&self, eval: &[bool]) -> bool {
         assert_eq!(
             eval.len(),
@@ -771,8 +694,7 @@ impl Circuit {
             .sum()
     }
 
-    /// The e-nodes selected by `eval`: the union of [`Provenance::selects`] over its true
-    /// variables, sorted.
+    /// The e-nodes selected by `eval`, sorted.
     pub fn selected_nodes(&self, eval: &[bool]) -> Vec<NodeIdx> {
         let mut nodes: Vec<NodeIdx> = self
             .variables()

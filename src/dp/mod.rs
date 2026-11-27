@@ -1,42 +1,4 @@
 //! The dynamic program over a nice tree decomposition.
-//!
-//! [`solve`] computes a minimum-cost *relaxed evaluation* of a circuit: a set `T` of true
-//! vertices that contains the root, contains all inputs of every AND gate in `T` and some input
-//! of every OR gate in `T`, and induces an acyclic subgraph (self-loops count as cycles). The
-//! design, the invariant of the tables and the correctness proof are in `docs/dp.md`; this
-//! module follows it section by section:
-//!
-//! - **Summary** (§3). A table entry is keyed by the summary of a partial evaluation at its
-//!   bag: `eval` (the true bag vertices), `known` (the true bag OR gates that already have a
-//!   true processed input) and reachability rows between true bag vertices of the same
-//!   nontrivial SCC. All three are `u64` masks over the colours of
-//!   [`NiceTreeDecomposition::bit_colouring`], so bags have at most 64 vertices.
-//! - **Costs** (§4). A variable's cost is charged once, at its forget bag.
-//! - **Transitions** (§5). Leaf, insert (with the AND, self-loop and cycle checks), forget
-//!   (with the OR check) and join (union of `known`, transitive closure of the rows).
-//! - **Tables** (§7.2). Each bag's table is built in an `FxHashMap` and then stored as a
-//!   vector sorted by summary; a child's table is dropped as soon as its parent's is complete.
-//! - **Back-pointers** (§7.1). Surviving entries get a record in an append-only arena, in
-//!   canonical key order; the arena is compacted when most of it has become unreachable. The
-//!   optimal evaluation is reconstructed with an explicit stack, without recursion.
-//! - **Determinism** (§7.4). Among candidates of exactly equal cost, the one with the smallest
-//!   back-pointer ids wins, and ids are assigned in key order, so the result does not depend on
-//!   hash-map iteration order or the platform.
-//! - **Pruning** (§7.3). Given an upper bound `B` (see [`pruning_bound`]), a candidate whose
-//!   represented evaluation already costs more than `B` is dropped.
-//! - **Limits** (§7.5). A deadline, a work limit and a memory cap (checked against the real
-//!   heap when [`CountingAllocator`](crate::memory::CountingAllocator) is installed, and before
-//!   every large allocation) stop the DP cleanly with [`DpOutcome::Incomplete`].
-//!
-//! In `allow_cycles` mode (§1.8 and §5.6) there are no rows and self-loops are allowed: the
-//! result is then a minimum-cost set closed under the AND and OR conditions, cycles permitted.
-//!
-//! With [`Reachability::Order`] (`docs/dp-order.md`), the rows encode a strict linear order
-//! of the true bag vertices of each nontrivial SCC instead of their reachability: the row of
-//! `x` is the mask of the same-SCC true bag vertices after `x`. Inserting a true cyclic vertex
-//! emits one candidate per admissible slot between its true in- and out-neighbours (§4.2),
-//! forget is unchanged (§4.3), and a join pairs only entries with equal `eval` and equal rows,
-//! with no transitive closure (§4.4). Everything else is shared with the reach modes.
 
 mod arena;
 mod state;
@@ -62,21 +24,12 @@ pub const PRUNING_RELATIVE_TOLERANCE: f64 = 1e-6;
 /// Absolute tolerance of [`pruning_bound`].
 pub const PRUNING_ABSOLUTE_TOLERANCE: f64 = 1e-9;
 
-/// The pruning bound to use with an upper bound `upper` on the optimum, typically the DAG cost
-/// of a greedy extraction: `upper * (1 + 1e-6) + 1e-9`.
-///
-/// The tolerance only absorbs floating-point rounding. The same costs are summed in different
-/// orders by the DP (in bag order), by the extraction's [`dag_cost`](crate::Extraction::dag_cost)
-/// (in class order), and by the simplifier when collect variables merges variables, so the
-/// DP's value of the optimal solution can exceed the greedy cost of the same set of e-nodes
-/// by a few ulps. Pruning with the bare greedy cost could then discard an optimal solution
-/// that ties with greedy. A larger tolerance only weakens pruning, never correctness.
+/// The pruning bound for an upper bound `upper` on the optimum.
 pub fn pruning_bound(upper: f64) -> f64 {
     upper * (1.0 + PRUNING_RELATIVE_TOLERANCE) + PRUNING_ABSOLUTE_TOLERANCE
 }
 
-/// The default memory limit of the DP: 4 GiB (on 32-bit targets, whose address space is at
-/// most 4 GiB anyway, `usize::MAX`).
+/// The default memory limit of the DP: 4 GiB.
 pub const DEFAULT_MEMORY_LIMIT: usize = if usize::BITS >= 64 {
     // Lossless: `usize` has at least 64 bits here.
     (4u64 << 30) as usize
@@ -84,61 +37,38 @@ pub const DEFAULT_MEMORY_LIMIT: usize = if usize::BITS >= 64 {
     usize::MAX
 };
 
-/// How the DP's summary ensures acyclicity: which pairs of true bag vertices it tracks
-/// reachability between (`docs/dp.md` §3), or a linear order of them (`docs/dp-order.md`).
-///
-/// All settings give the same optimum (possibly with a different optimal extraction).
-/// [`Scc`](Self::Scc) is never slower than [`All`](Self::All), and usually much faster;
-/// [`All`](Self::All) exists for comparison with the summary of the 2024 preprint. Whether
-/// [`Order`](Self::Order) or [`Scc`](Self::Scc) has smaller tables depends on the instance
-/// (`docs/dp-order.md` §6).
+/// How the DP's summary ensures acyclicity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Reachability {
     /// Only between vertices of the same nontrivial SCC, along edges inside it (the default).
-    /// Any path between two vertices of one SCC stays inside it, so no cycle is missed.
     #[default]
     Scc,
     /// Between all true bag vertices, along all edges (the summary of the 2024 preprint).
-    /// Implemented by treating the whole circuit as a single nontrivial SCC, for which the
-    /// argument of `docs/dp.md` holds unchanged.
     All,
-    /// No reachability: a strict linear order of the true bag vertices of each nontrivial SCC,
-    /// consistent with some topological order of the true vertices below the bag (the
-    /// technique of Bonamy et al., WG 2018; `docs/dp-order.md`). Same SCCs as
-    /// [`Scc`](Self::Scc); at most `2^O(w log w)` states per bag instead of `2^O(w^2)`.
+    /// A linear order of the true bag vertices of each nontrivial SCC.
     Order,
 }
 
 /// Options of [`solve`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DpOptions {
-    /// Allow cycles: drop the acyclicity requirement (`docs/dp.md` §1.8).
+    /// Allow cycles: drop the acyclicity requirement.
     pub allow_cycles: bool,
     /// Which reachability (or order) the summary tracks (irrelevant with `allow_cycles`).
     pub reachability: Reachability,
-    /// The pruning bound: candidates whose represented evaluation costs more than this are
-    /// dropped. It must be at least the optimum (or `None` for no pruning); see
-    /// [`pruning_bound`].
+    /// The pruning bound: candidates whose represented evaluation costs more than this are dropped.
     pub bound: Option<f64>,
-    /// Stop with [`Limit::Deadline`] once this instant has passed. Checked before every bag,
-    /// before sorting a completed table, and every 1024 candidates (see
-    /// [`DpStats::candidates`]).
+    /// Stop with [`Limit::Deadline`] once this instant has passed.
     pub deadline: Option<Instant>,
-    /// Stop with [`Limit::Work`] after this many candidates (a deterministic measure of work,
-    /// unlike the deadline).
+    /// Stop with [`Limit::Work`] after this many candidates.
     pub max_candidates: Option<u64>,
-    /// Stop with [`Limit::Memory`] before memory use would exceed this many bytes (`None`: no
-    /// limit). With [`CountingAllocator`](crate::memory::CountingAllocator) installed as the
-    /// global allocator, this is the whole process's live heap, checked every 1024 candidates
-    /// and before every large allocation of the DP. Otherwise it is the DP's estimate of its
-    /// tables and arena ([`DpStats::peak_bytes`]), which is deterministic but approximate.
+    /// Stop with [`Limit::Memory`] before memory use would exceed this many bytes.
     pub memory_limit: Option<usize>,
 }
 
 impl Default for DpOptions {
-    /// Acyclic, SCC reachability, no pruning, no deadline or work limit, a memory limit of
-    /// [`DEFAULT_MEMORY_LIMIT`].
+    /// Acyclic, SCC reachability, no pruning or limits except [`DEFAULT_MEMORY_LIMIT`].
     fn default() -> Self {
         Self {
             allow_cycles: false,
@@ -175,14 +105,13 @@ pub enum DpOutcome {
         /// Its true vertices, sorted.
         true_vertices: Vec<VertexId>,
     },
-    /// The circuit has no relaxed evaluation of cost at most the pruning bound (or none at all
-    /// without a bound).
+    /// No relaxed evaluation within the pruning bound exists.
     NoSolution,
     /// The DP stopped at a limit; nothing is known about the optimum.
     Incomplete(Limit),
 }
 
-/// Statistics of a [`solve`] run. Everything except `time` is deterministic.
+/// Statistics of a [`solve`] run.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DpStats {
     /// Number of bags processed.
@@ -193,23 +122,15 @@ pub struct DpStats {
     pub total_states: u64,
     /// The number of entries of every completed table, in bag (post-) order.
     pub bag_states: Vec<usize>,
-    /// The number of candidates generated, including those rejected by a check or pruned: two
-    /// per child entry at an insert bag (one for the root), one per child entry at a forget
-    /// bag, one per pair of entries with equal `eval` at a join bag. With
-    /// [`Reachability::Order`], an insert bag also counts one for each admissible slot after
-    /// the first, and a join bag only pairs with equal `eval` *and* equal rows (the only pairs
-    /// it generates). The counts of different modes therefore measure different work.
+    /// The number of candidates generated, including rejected and pruned ones.
     pub candidates: u64,
     /// The largest number of records the back-pointer arena held at once.
     pub peak_arena_records: usize,
     /// How many times the arena was compacted.
     pub arena_compactions: usize,
-    /// The peak of the DP's estimate of its memory (tables and arena) in bytes, as seen at the
-    /// limit checks. Deterministic.
+    /// The peak of the DP's estimate of its memory, in bytes.
     pub peak_bytes: usize,
-    /// The peak live heap of the process seen at the limit checks, if
-    /// [`CountingAllocator`](crate::memory::CountingAllocator) is installed. Not
-    /// deterministic in general (it includes everything else the process allocates).
+    /// The peak live heap seen at the limit checks, if the counting allocator is installed.
     pub peak_heap_bytes: Option<usize>,
     /// Wall-clock time, serialized as seconds.
     #[serde(rename = "seconds", serialize_with = "serialize_seconds")]
@@ -233,18 +154,6 @@ pub struct DpResult {
 }
 
 /// Runs the dynamic program.
-///
-/// The inputs must belong together: `circuit` is compacted (dense vertex ids), `sccs` are its
-/// strongly connected components, `nice` is a nice tree decomposition of
-/// [`UndirectedGraph::from_circuit(circuit)`](crate::UndirectedGraph::from_circuit) rooted at
-/// the circuit's root (see [`NiceTreeDecomposition::new`]), and `colouring` is its
-/// [`colouring`](NiceTreeDecomposition::colouring). The returned evaluation is checked
-/// independently (it must be a relaxed evaluation of `circuit` with the reported cost) before
-/// it is returned.
-///
-/// # Errors
-/// - [`Error::WidthTooLarge`] if a bag has more than 64 vertices.
-/// - [`Error::Internal`] if the inputs do not fit together or a consistency check fails.
 pub fn solve(
     circuit: &Circuit,
     sccs: &Sccs,
@@ -263,19 +172,13 @@ pub struct TableEntry {
     pub eval: u64,
     /// The true bag OR gates with a true processed input.
     pub known: u64,
-    /// One row per true cyclic bag vertex, in colour order (`docs/dp.md` §3.3; with
-    /// [`Reachability::Order`], `docs/dp-order.md` §2.2).
+    /// One row per true cyclic bag vertex, in colour order.
     pub rows: Vec<u64>,
     /// The cost of the true forgotten variables.
     pub cost: f64,
 }
 
-/// [`solve`], also returning the entries of every completed table, in bag order, each table
-/// sorted by key. For tests that compare the tables of different modes; it keeps every table
-/// in memory.
-///
-/// # Errors
-/// As for [`solve`].
+/// [`solve`], also returning the entries of every table.
 #[doc(hidden)]
 pub fn solve_recording_tables(
     circuit: &Circuit,
@@ -378,8 +281,8 @@ enum Back {
 }
 
 impl Back {
-    /// The canonical tie key of `docs/dp.md` §7.4: among candidates of equal cost for the same
-    /// summary, the smallest key wins. All candidates of one table have the same variant.
+    /// The canonical tie key: among candidates of equal cost for the same summary, the smallest key
+    /// wins. All candidates of one table have the same variant.
     #[inline]
     fn tie(self) -> u64 {
         match self {
@@ -462,8 +365,8 @@ impl Builder {
     }
 }
 
-/// The masks and flags of the bag being processed (`docs/dp.md` §3.3), computed from the
-/// child's vertex set `X_c` when the bag is processed rather than stored for every bag.
+/// The masks and flags of the bag being processed, computed from the child's vertex set `X_c` when
+/// the bag is processed rather than stored for every bag.
 #[derive(Clone, Copy, Debug, Default)]
 struct BagMasks {
     /// The inputs and outputs of the inserted vertex in `X_c`.
@@ -762,14 +665,14 @@ impl<'a> Dp<'a> {
             .sum()
     }
 
-    /// Insert bag `i` of `u` (`docs/dp.md` §5.2).
+    /// Insert bag `i` of `u`.
     fn insert(&mut self, i: usize, u: u32, child: Table) -> Result<Builder, Stop> {
         let m = self.masks(self.nice.bag(i - 1), Some(u));
         let ui = self.info[u as usize];
         let b = self.bit(u);
         let is_root = u == self.circuit.root().0;
         let prune_true = ui.gate == Gate::Variable && self.bound.is_finite();
-        // Order mode, u cyclic: one candidate per admissible slot (`docs/dp-order.md` §4.2).
+        // Order mode, u cyclic: one candidate per admissible slot.
         let slotted = self.order && ui.cyclic;
         let mut builder = Builder::new();
         for Entry { state, cost, id } in child.entries {
@@ -826,8 +729,8 @@ impl<'a> Dp<'a> {
         Ok(builder)
     }
 
-    /// Steps 1-3 of inserting `u` as true into `state` (`docs/dp.md` §5.2): the self-loop and
-    /// AND checks, and the new `known`; `None` if a check fails.
+    /// Steps 1-3 of inserting `u` as true into `state`: the self-loop and AND checks, and the new
+    /// `known`; `None` if a check fails.
     #[inline]
     fn insert_true_known(
         &self,
@@ -903,7 +806,7 @@ impl<'a> Dp<'a> {
         })
     }
 
-    /// Forget bag of `u` (`docs/dp.md` §5.3).
+    /// Forget bag of `u`.
     fn forget(&mut self, i: usize, u: u32, child: Table) -> Result<Builder, Stop> {
         let ui = self.info[u as usize];
         let b = self.bit(u);
@@ -945,7 +848,7 @@ impl<'a> Dp<'a> {
         Ok(builder)
     }
 
-    /// Join bag `i` (`docs/dp.md` §5.4): combines entries with equal `eval`.
+    /// Join bag `i`: combines entries with equal `eval`.
     fn join(&mut self, i: usize, left: &Table, right: &Table) -> Result<Builder, Stop> {
         let m = self.masks(self.nice.bag(i), None);
         let (l, r) = (&left.entries, &right.entries);
@@ -1015,10 +918,9 @@ impl<'a> Dp<'a> {
         Ok(builder)
     }
 
-    /// The order-mode join of two groups of entries with equal `eval` (`docs/dp-order.md`
-    /// §4.4, §7.2): pairs only entries with equal rows (equal linear orders), with `known`
-    /// ORed, costs added and no closure. The right group is sorted by `(rows, known)` and
-    /// each left entry looks up its equal-rows range in it.
+    /// The order-mode join of two groups of entries with equal `eval`: pairs only entries with
+    /// equal rows (equal linear orders), with `known` ORed, costs added and no closure. The right
+    /// group is sorted by `(rows, known)` and each left entry looks up its equal-rows range in it.
     fn join_orders(
         &mut self,
         builder: &mut Builder,
@@ -1118,11 +1020,11 @@ impl<'a> Dp<'a> {
 /// Pairs of entries of one `eval` group compared by the debug check of the order-mode join.
 const DEBUG_CHECK_MAX_PAIRS: usize = 1 << 16;
 
-/// A debug check of the order-mode join (`docs/dp-order.md` §4.4): every pair of entries of
-/// one `eval` group with different rows would have been rejected by the reach join's closure,
-/// since two different linear orders of one set reverse some pair. So the order join, which
-/// never generates such pairs, loses nothing that the reach join would have kept. Skipped for
-/// groups with more than [`DEBUG_CHECK_MAX_PAIRS`] pairs.
+/// A debug check of the order-mode join: every pair of entries of one `eval` group with different
+/// rows would have been rejected by the reach join's closure, since two different linear orders of
+/// one set reverse some pair. So the order join, which never generates such pairs, loses nothing
+/// that the reach join would have kept. Skipped for groups with more than [`DEBUG_CHECK_MAX_PAIRS`]
+/// pairs.
 fn debug_check_unmatched_orders(l: &[Entry], r: &[Entry], owners: u64) {
     if l.len().saturating_mul(r.len()) > DEBUG_CHECK_MAX_PAIRS {
         return;
@@ -1174,8 +1076,7 @@ fn verify_relaxed(circuit: &Circuit, truth: &[bool], allow_cycles: bool, cost: f
     Ok(())
 }
 
-/// Whether two sums of the same non-negative costs agree up to a relative error of `1e-9`
-/// (they differ only by rounding, since they add the same numbers in different orders).
+/// Whether two sums of the same non-negative costs agree up to rounding.
 pub fn costs_match(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
 }

@@ -1,31 +1,4 @@
 //! Tree decompositions of the undirected graph underlying a circuit.
-//!
-//! The dynamic program runs over a tree decomposition of the circuit's *underlying undirected
-//! simple graph*: directions, self-loops and parallel edges are dropped, and the root gate is
-//! included like any other vertex. [`UndirectedGraph::from_circuit`] builds that graph, and a
-//! [`Decomposer`] turns it into a [`TreeDecomposition`]. Four backends are provided:
-//!
-//! - [`Goatd`] (the default): the portfolio of the `goatd` crate, which combines greedy
-//!   elimination orders, nested dissection and the FlowCutter solver of the PACE 2017
-//!   challenge. Deterministic by default (see [`GoatdBudget`]).
-//! - [`Arboretum`]: the heuristic solver of the `arboretum-td` crate (reduction rules, safe
-//!   separators and greedy elimination orders), deterministic.
-//! - [`Elimination`]: a greedy elimination order (min-fill or min-degree), computed in-house.
-//!   Much weaker than the two above on wide graphs, but it costs microseconds on small ones;
-//!   the solver tries it first (see [the solver](mod@crate::solve)). [`lower_bound`] gives a
-//!   treewidth lower bound to compare against.
-//! - [`PaceTd`]: reads a decomposition in the PACE `.td` format from a file, so any external
-//!   solver can be used. [`pace`] also writes graphs (`.gr`) and decompositions (`.td`) for
-//!   that purpose.
-//!
-//! Every backend's output is completed and checked before it is returned: a decomposition of a
-//! disconnected graph may come back as a forest, which is linked into a tree, and a vertex
-//! without edges that appears in no bag gets a bag of its own. The result is then validated
-//! with [`TreeDecomposition::validate`]. The width only affects the running time of the
-//! dynamic program, never its correctness.
-//!
-//! The rooted, binary form the dynamic program consumes is built by
-//! [`NiceTreeDecomposition`](crate::nice::NiceTreeDecomposition).
 
 mod arboretum;
 pub mod elimination;
@@ -45,13 +18,11 @@ pub use self::pace::PaceTd;
 /// Errors from building, reading or checking tree decompositions.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum DecomposeError {
-    /// A graph could not be built (an edge endpoint out of range, or a circuit whose vertex
-    /// ids are not dense).
+    /// A graph could not be built.
     #[error("invalid graph: {0}")]
     InvalidGraph(String),
 
-    /// A tree decomposition does not satisfy the definition for its graph. The message names
-    /// the first violation found.
+    /// A tree decomposition does not satisfy the definition for its graph.
     #[error("invalid tree decomposition: {0}")]
     InvalidDecomposition(String),
 
@@ -92,9 +63,6 @@ pub enum DecomposeError {
 }
 
 /// A simple undirected graph on the vertices `0..n`: no self-loops, no parallel edges.
-///
-/// Adjacency lists are sorted. Built from a circuit by [`from_circuit`](Self::from_circuit), in
-/// which case vertex `i` is the circuit vertex [`VertexId(i)`](crate::VertexId).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndirectedGraph {
     /// `adjacency[offsets[v]..offsets[v + 1]]` are the neighbours of `v`, sorted.
@@ -103,12 +71,7 @@ pub struct UndirectedGraph {
 }
 
 impl UndirectedGraph {
-    /// The graph on `0..num_vertices` with the given edges, in either orientation and any
-    /// order. Self-loops are dropped and repeated edges are kept once.
-    ///
-    /// # Errors
-    /// [`DecomposeError::InvalidGraph`] if an endpoint is out of range or `num_vertices` does
-    /// not fit in `u32`.
+    /// The graph on `0..num_vertices` with the given edges, in either orientation and any order.
     pub fn new(
         num_vertices: usize,
         edges: impl IntoIterator<Item = (u32, u32)>,
@@ -143,12 +106,7 @@ impl UndirectedGraph {
         Ok(Self { offsets, adjacency })
     }
 
-    /// The underlying undirected simple graph of `circuit`, root included. Vertex `i` of the
-    /// graph is the circuit vertex `VertexId(i)`.
-    ///
-    /// # Errors
-    /// [`DecomposeError::InvalidGraph`] if the circuit has removed vertices (ids are not dense);
-    /// call [`Circuit::compact`] first.
+    /// The underlying undirected simple graph of `circuit`, root included.
     pub fn from_circuit(circuit: &Circuit) -> Result<Self, DecomposeError> {
         if circuit.id_bound() != circuit.num_vertices() {
             return Err(DecomposeError::InvalidGraph(format!(
@@ -237,10 +195,6 @@ impl UndirectedGraph {
 }
 
 /// A tree decomposition: bags of vertices and the edges of a tree over the bags.
-///
-/// Bags are indexed `0..num_bags()` and stored sorted without repeats. A value of this type is
-/// not necessarily valid; [`validate`](Self::validate) checks it against a graph. Every
-/// [`Decomposer`] returns validated decompositions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeDecomposition {
     bags: Vec<Vec<u32>>,
@@ -248,9 +202,7 @@ pub struct TreeDecomposition {
 }
 
 impl TreeDecomposition {
-    /// A decomposition with the given bags and tree edges (pairs of bag indices, in either
-    /// orientation). Bags are sorted and deduplicated; edges are stored as `(a, b)` with
-    /// `a < b`, sorted and deduplicated. Nothing else is checked.
+    /// A decomposition with the given bags and tree edges (pairs of bag indices).
     pub fn new(bags: Vec<Vec<u32>>, edges: Vec<(usize, usize)>) -> Self {
         let bags = bags
             .into_iter()
@@ -306,8 +258,7 @@ impl TreeDecomposition {
         self.bags.iter().map(Vec::len).max().unwrap_or(0)
     }
 
-    /// The width: the size of the largest bag minus one. A decomposition whose bags are all
-    /// empty (or that has no bags) has width 0 by this definition.
+    /// The width: the size of the largest bag minus one.
     pub fn width(&self) -> usize {
         self.max_bag_size().saturating_sub(1)
     }
@@ -368,16 +319,7 @@ impl TreeDecomposition {
         self
     }
 
-    /// Checks that this is a tree decomposition of `graph`:
-    ///
-    /// - every bag vertex is a vertex of `graph`;
-    /// - the bag edges form a tree (connected and acyclic, no self-loops); there is at least
-    ///   one bag unless the graph has no vertices;
-    /// - every vertex is in some bag, and every edge has both endpoints in some bag;
-    /// - for every vertex, the bags containing it form a connected subtree.
-    ///
-    /// # Errors
-    /// [`DecomposeError::InvalidDecomposition`] naming the first violation found.
+    /// Checks that this is a tree decomposition of `graph`.
     pub fn validate(&self, graph: &UndirectedGraph) -> Result<(), DecomposeError> {
         let bad = |msg: String| Err(DecomposeError::InvalidDecomposition(msg));
         let n = graph.num_vertices();
@@ -516,19 +458,11 @@ fn for_each_common(a: &[u32], b: &[u32], mut f: impl FnMut(u32)) {
 }
 
 /// A tree decomposition algorithm.
-///
-/// Implementations return a decomposition that has been checked with
-/// [`TreeDecomposition::validate`] against `graph`. They handle every graph, including graphs
-/// with no vertices, a single vertex, or several connected components.
 pub trait Decomposer {
     /// A short name for the backend, for logs and reports.
     fn name(&self) -> &'static str;
 
     /// Computes a tree decomposition of `graph`.
-    ///
-    /// # Errors
-    /// If the backend fails, or (for [`PaceTd`]) the input file cannot be read or does not
-    /// describe a tree decomposition of `graph`.
     fn decompose(&self, graph: &UndirectedGraph) -> Result<TreeDecomposition>;
 }
 

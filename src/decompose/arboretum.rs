@@ -8,15 +8,10 @@ use arboretum_td::solver::Solver;
 use super::{DecomposeError, Decomposer, TreeDecomposition, UndirectedGraph, finish};
 use crate::error::Result;
 
-/// The heuristic solver of `arboretum-td` (`Solver::default_heuristic`): reduction rules, safe
-/// separators, and the best of the min-fill, min-degree and min-fill-degree elimination
-/// orders on each atom. It has no time budget and is deterministic (its internal hash maps use
-/// a fixed hasher, and its one random step uses a fixed seed unless [`seed`](Self::seed) is
-/// set).
+/// The heuristic tree decomposition solver of `arboretum-td`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Arboretum {
-    /// The seed for arboretum's randomized separator search; `None` uses arboretum's built-in
-    /// fixed seed.
+    /// The seed for arboretum's separator search (`None`: arboretum's default).
     pub seed: Option<u64>,
 }
 

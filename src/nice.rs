@@ -1,41 +1,4 @@
-//! Nice tree decompositions, stored as a flat array in post-order, and the bit-position
-//! colouring of their vertices.
-//!
-//! A *nice* tree decomposition is rooted, its root and its leaves have empty bags, and every
-//! other bag is one of:
-//!
-//! - an **insert** bag of `v`: its one child's bag plus `v` (which the child lacks);
-//! - a **forget** bag of `v`: its one child's bag minus `v` (which the child has);
-//! - a **join** bag: two children whose bags both equal its own.
-//!
-//! [`NiceTreeDecomposition::new`] builds one from any [`TreeDecomposition`], rooted at a bag
-//! containing a given vertex (the circuit's root gate), with these conventions:
-//!
-//! - The input decomposition is rooted at its first bag containing the root vertex. Above it,
-//!   forget bags remove that bag's vertices one at a time, so the last bag is empty.
-//! - *Forget early, insert late.* For an input bag `P` with children `Q_1, ..., Q_m` (in bag
-//!   order), let `P' = P ∩ (Q_1 ∪ ... ∪ Q_m)`. Above each child, first the vertices of
-//!   `Q_i \ P` are forgotten and then those of `P' \ Q_i` are inserted, reaching `P'`. The `m`
-//!   copies of `P'` are combined by `m - 1` join bags (left-deep: the first join combines the
-//!   first two children, each further join adds the next child as its right child). Then the
-//!   vertices of `P \ P'`, which are in no child, are inserted. An input leaf `P` becomes an
-//!   empty leaf bag followed by inserts of `P`.
-//! - Runs of inserts or forgets are in increasing vertex order, so the construction is
-//!   deterministic.
-//!
-//! Forgetting before inserting keeps every bag within the size of an input bag, and every input
-//! bag reappears, so the width is exactly that of the input decomposition. Every vertex is
-//! forgotten at exactly one bag (the parent of the topmost bag containing it).
-//!
-//! **Layout.** Bags are stored in post-order in one array; the root is the last bag. The child
-//! of an insert or forget bag at index `i` is `i - 1`. A join at index `i` has its right child at
-//! `i - 1` and stores the index of its left child. Bag contents are stored contiguously, sorted.
-//! No recursion is used anywhere, so arbitrarily deep decompositions are fine.
-//!
-//! **Colouring.** [`NiceTreeDecomposition::colouring`] gives each vertex a colour such that
-//! vertices sharing a bag get different colours, using at most as many colours as the largest
-//! bag has vertices. The dynamic program uses colours as bit positions in `u64` masks, which
-//! [`NiceTreeDecomposition::bit_colouring`] checks are available.
+//! Nice tree decompositions and the bit-position colouring of their vertices.
 
 use crate::decompose::{DecomposeError, TreeDecomposition, UndirectedGraph};
 use crate::error::{Error, Result};
@@ -55,8 +18,7 @@ pub enum BagKind {
     Insert(u32),
     /// Forgets the vertex: the bag is the child's bag (at index `i - 1`) minus the vertex.
     Forget(u32),
-    /// Joins two children with the same bag as this one: the left child at index `left` and the
-    /// right child at index `i - 1`.
+    /// Joins the child at index `left` and the child at index `i - 1`.
     Join {
         /// Index of the left child.
         left: u32,
@@ -79,7 +41,7 @@ pub enum Children {
     },
 }
 
-/// A nice tree decomposition stored in post-order. See the [module docs](self).
+/// A nice tree decomposition stored in post-order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NiceTreeDecomposition {
     kinds: Vec<BagKind>,
@@ -107,13 +69,7 @@ struct Frame {
 }
 
 impl NiceTreeDecomposition {
-    /// Builds the nice tree decomposition of `td`, a tree decomposition of `graph`, rooted at a
-    /// bag containing `root_vertex`. See the [module docs](self) for the conventions.
-    ///
-    /// # Errors
-    /// [`DecomposeError::InvalidDecomposition`] if `td` is not a tree decomposition of `graph`,
-    /// or [`DecomposeError::RootNotInDecomposition`] if `root_vertex` is not a vertex of
-    /// `graph`.
+    /// Builds the nice tree decomposition of `td`, rooted at a bag containing `root_vertex`.
     pub fn new(
         graph: &UndirectedGraph,
         td: &TreeDecomposition,
@@ -255,8 +211,7 @@ impl NiceTreeDecomposition {
         self.forget_bag.len()
     }
 
-    /// The vertex the decomposition is rooted at: the input bag at the top of the decomposition,
-    /// below the final chain of forget bags, contains it.
+    /// The vertex the decomposition is rooted at.
     #[inline]
     pub fn root_vertex(&self) -> u32 {
         self.root_vertex
@@ -317,8 +272,7 @@ impl NiceTreeDecomposition {
         self.max_bag_size.saturating_sub(1)
     }
 
-    /// The decomposition as a plain [`TreeDecomposition`] (one bag per nice bag, an edge from
-    /// each bag to each child), for cross-checking.
+    /// The decomposition as a plain [`TreeDecomposition`].
     pub fn to_tree_decomposition(&self) -> TreeDecomposition {
         let bags = (0..self.num_bags()).map(|i| self.bag(i).to_vec()).collect();
         let mut edges = Vec::with_capacity(self.num_bags());
@@ -335,14 +289,7 @@ impl NiceTreeDecomposition {
         TreeDecomposition::new(bags, edges)
     }
 
-    /// Checks that this is a nice tree decomposition of `graph` in the layout described in the
-    /// [module docs](self): the bags are in post-order with the root last; the root and the
-    /// leaves are empty; insert, forget and join bags relate to their children as they should;
-    /// and it is a tree decomposition of `graph` (every vertex is forgotten exactly once, which
-    /// gives connectedness, and every edge is in some bag).
-    ///
-    /// # Errors
-    /// [`DecomposeError::InvalidNice`] naming the first violation found.
+    /// Checks that this is a nice tree decomposition of `graph`.
     pub fn validate(&self, graph: &UndirectedGraph) -> Result<(), DecomposeError> {
         let bad = |msg: String| Err(DecomposeError::InvalidNice(msg));
         let n = graph.num_vertices();
@@ -469,10 +416,7 @@ impl NiceTreeDecomposition {
         Ok(())
     }
 
-    /// Colours the vertices so that vertices sharing a bag get different colours. Colours are
-    /// assigned top-down: at the bag that forgets `v`, `v` gets the smallest colour not used by
-    /// that bag's vertices (all of which are forgotten higher up, so already coloured). At most
-    /// [`max_bag_size`](Self::max_bag_size) colours are used.
+    /// Colours the vertices so that vertices sharing a bag get different colours.
     pub fn colouring(&self) -> Colouring {
         const NONE: u32 = u32::MAX;
         let mut colours = vec![NONE; self.num_vertices()];
@@ -504,11 +448,7 @@ impl NiceTreeDecomposition {
         }
     }
 
-    /// The [`colouring`](Self::colouring), after checking that its colours fit in the bit
-    /// positions of a `u64`.
-    ///
-    /// # Errors
-    /// [`Error::WidthTooLarge`] if the width exceeds [`MAX_WIDTH`] (63).
+    /// The [`colouring`](Self::colouring), checked to fit in a `u64`.
     pub fn bit_colouring(&self) -> Result<Colouring> {
         if self.max_bag_size > MAX_BAG_SIZE {
             return Err(Error::WidthTooLarge {
@@ -520,8 +460,7 @@ impl NiceTreeDecomposition {
     }
 }
 
-/// A colouring of the vertices of a [`NiceTreeDecomposition`] in which vertices sharing a bag
-/// have different colours.
+/// A colouring in which vertices sharing a bag have different colours.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Colouring {
     colours: Vec<u32>,
@@ -541,15 +480,13 @@ impl Colouring {
         &self.colours
     }
 
-    /// The number of colours used: every colour is below this. At most the size of the largest
-    /// bag.
+    /// The number of colours used: every colour is below this.
     #[inline]
     pub fn max_colours(&self) -> usize {
         self.num_colours
     }
 
-    /// The bit of `v`: `1 << colour(v)`. Only meaningful for a colouring from
-    /// [`NiceTreeDecomposition::bit_colouring`].
+    /// The bit of `v`: `1 << colour(v)`.
     #[inline]
     pub fn bit(&self, v: u32) -> u64 {
         let c = self.colours[v as usize];
@@ -563,12 +500,7 @@ impl Colouring {
         vertices.iter().fold(0, |m, &v| m | self.bit(v))
     }
 
-    /// Checks that vertices sharing a bag of `nice` have different colours and that every
-    /// colour is below [`max_colours`](Self::max_colours), which is at most the largest bag
-    /// size.
-    ///
-    /// # Errors
-    /// [`DecomposeError::InvalidNice`] naming a violation.
+    /// Checks that this is a valid colouring of `nice`.
     pub fn validate(&self, nice: &NiceTreeDecomposition) -> Result<(), DecomposeError> {
         let bad = |msg: String| Err(DecomposeError::InvalidNice(msg));
         if self.colours.len() != nice.num_vertices() {

@@ -1,27 +1,9 @@
 //! Turning a set of selected e-nodes into an extraction.
-//!
-//! A solver for the circuit produces an evaluation, whose true variables select a set `S` of
-//! e-nodes ([`Circuit::selected_nodes`]). `S` may contain more than one e-node per e-class (for
-//! example, extra zero-cost e-nodes), so it is not directly an extraction.
-//! [`extraction_from_nodes`] picks one e-node per needed e-class from `S`:
-//!
-//! 1. Compute the least fixpoint of *derivable* e-classes: an e-class is derivable if some
-//!    e-node of `S` in it has all its child e-classes derivable. The *rank* of an e-class is the
-//!    round of this fixpoint iteration in which it first becomes derivable (e-classes with a leaf
-//!    e-node in `S` have rank 0).
-//! 2. Walk down from the roots, and for each e-class reached pick an e-node of `S` in it whose
-//!    child e-classes all have strictly smaller rank (one exists by definition of the rank).
-//!
-//! Ranks strictly decrease along chosen edges, so the result is acyclic; it uses only e-nodes of
-//! `S`, at most one per e-class, so its cost is at most the total cost of `S`. When `S` comes
-//! from a valid, satisfying, acyclic evaluation of the e-graph's circuit, every root is
-//! derivable, because the true vertices can be ordered topologically.
 
 use crate::circuit::Circuit;
 use crate::egraph::{ClassIdx, EGraph, Extraction, NodeIdx};
 
-/// The derivation rank of every e-class with respect to the selected e-nodes (`None` if not
-/// derivable). `selected` is indexed by [`NodeIdx`]. See the [module docs](self).
+/// The derivation rank of every e-class (`None` if not derivable).
 pub fn derivation_ranks(egraph: &EGraph, selected: &[bool]) -> Vec<Option<u32>> {
     assert_eq!(selected.len(), egraph.num_nodes());
     let mut rank: Vec<Option<u32>> = vec![None; egraph.num_classes()];
@@ -60,12 +42,7 @@ pub fn derivation_ranks(egraph: &EGraph, selected: &[bool]) -> Vec<Option<u32>> 
     rank
 }
 
-/// Picks an acyclic extraction from the selected e-nodes `nodes` (see the [module docs](self)).
-///
-/// Among the admissible e-nodes of an e-class it picks the cheapest, breaking ties by index.
-/// The result contains exactly the e-classes reachable from the roots, passes
-/// [`Extraction::check`], and has [`Extraction::dag_cost`] at most the total cost of `nodes`.
-/// Returns `None` if some root e-class is not derivable from `nodes`.
+/// Picks an acyclic extraction from the selected e-nodes `nodes`.
 pub fn extraction_from_nodes(egraph: &EGraph, nodes: &[NodeIdx]) -> Option<Extraction> {
     let mut selected = vec![false; egraph.num_nodes()];
     for &n in nodes {
@@ -111,8 +88,7 @@ pub fn extraction_from_nodes(egraph: &EGraph, nodes: &[NodeIdx]) -> Option<Extra
     Some(extraction)
 }
 
-/// [`extraction_from_nodes`] applied to the e-nodes selected by an evaluation of a circuit
-/// whose provenance refers to `egraph` (see [`Circuit::selected_nodes`]).
+/// [`extraction_from_nodes`] applied to the e-nodes selected by `eval`.
 pub fn extraction_from_evaluation(
     egraph: &EGraph,
     circuit: &Circuit,
@@ -121,13 +97,7 @@ pub fn extraction_from_evaluation(
     extraction_from_nodes(egraph, &circuit.selected_nodes(eval))
 }
 
-/// The e-classes *supported* by the selected e-nodes, for cyclic-allowed extraction: the
-/// greatest set `D` of e-classes such that every e-class in `D` has a selected e-node all of
-/// whose child e-classes are in `D`. `selected` is indexed by [`NodeIdx`]; the result by
-/// [`ClassIdx`].
-///
-/// Computed by starting from all e-classes and repeatedly dropping e-classes without such an
-/// e-node. Every set with the defining property is contained in the result.
+/// The e-classes supported by the selected e-nodes.
 pub fn supported_classes(egraph: &EGraph, selected: &[bool]) -> Vec<bool> {
     assert_eq!(selected.len(), egraph.num_nodes());
     let mut supported = vec![true; egraph.num_classes()];
@@ -160,14 +130,7 @@ pub fn supported_classes(egraph: &EGraph, selected: &[bool]) -> Vec<bool> {
     supported
 }
 
-/// Picks a possibly cyclic extraction from the selected e-nodes `nodes`, for cyclic-allowed
-/// extraction: walks down from the roots and, for each e-class reached, picks the cheapest
-/// selected e-node (ties by index) whose child e-classes are all
-/// [supported](supported_classes).
-///
-/// The result contains exactly the e-classes reachable from the roots, passes
-/// [`Extraction::check_allow_cycles`], and has [`Extraction::dag_cost`] at most the total cost
-/// of `nodes`. Returns `None` if some root e-class is not supported.
+/// Picks a possibly cyclic extraction from the selected e-nodes `nodes`.
 pub fn extraction_from_nodes_allow_cycles(
     egraph: &EGraph,
     nodes: &[NodeIdx],
