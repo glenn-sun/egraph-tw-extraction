@@ -8,12 +8,12 @@
 //! - [`Goatd`] (the default): the portfolio of the `goatd` crate, which combines greedy
 //!   elimination orders, nested dissection and the FlowCutter solver of the PACE 2017
 //!   challenge. Deterministic by default (see [`GoatdBudget`]).
-//! - [`Arboretum`]: the heuristic mode of the `arboretum-td` crate (PACE 2017 winner's
-//!   framework), deterministic.
+//! - [`Arboretum`]: the heuristic solver of the `arboretum-td` crate (reduction rules, safe
+//!   separators and greedy elimination orders), deterministic.
 //! - [`Elimination`]: a greedy elimination order (min-fill or min-degree), computed in-house.
 //!   Much weaker than the two above on wide graphs, but it costs microseconds on small ones;
-//!   the solver tries it first (see [the solver](mod@crate::solve)). [`lower_bound`] gives a treewidth lower
-//!   bound to compare against.
+//!   the solver tries it first (see [the solver](mod@crate::solve)). [`lower_bound`] gives a
+//!   treewidth lower bound to compare against.
 //! - [`PaceTd`]: reads a decomposition in the PACE `.td` format from a file, so any external
 //!   solver can be used. [`pace`] also writes graphs (`.gr`) and decompositions (`.td`) for
 //!   that purpose.

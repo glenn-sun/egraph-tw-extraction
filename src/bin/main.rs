@@ -1,6 +1,8 @@
 //! Command-line interface: optimal extraction of an e-graph in the egraph-serialize JSON format,
 //! with output in extraction-gym's result format. Run with `--help` for usage.
 
+#![warn(missing_docs)]
+
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -296,7 +298,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Writes the graph of the simplified circuit, as [`solve`] will decompose it.
+/// Writes the graph of the simplified circuit, as [`solve()`] will decompose it.
 fn write_graph(egraph: &EGraph, options: &SolveOptions, path: &Path) -> Result<()> {
     let mut circuit = Conversion::new(egraph).circuit;
     let mut simplify_options = options.simplify.clone();

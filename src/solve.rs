@@ -104,7 +104,8 @@ pub enum Status {
     /// The tree decomposition is too wide for the DP (width above 63).
     #[serde(rename = "width-too-large")]
     WidthTooLarge,
-    /// The DP exceeded the memory limit.
+    /// The DP stopped at the memory limit (it checks before allocating, so the limit is not
+    /// exceeded), or ran out of back-pointer ids.
     #[serde(rename = "oom")]
     OutOfMemory,
 }
