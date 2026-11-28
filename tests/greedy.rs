@@ -10,8 +10,8 @@ use egraph_tw_extraction::extract::extraction_from_nodes;
 use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
 use egraph_tw_extraction::greedy::{Limit, greedy_dag, greedy_dag_until};
 use egraph_tw_extraction::{
-    Decomposer, DecomposerChoice, EGraph, EGraphBuilder, Extraction, GreedyStatus, NodeIdx,
-    SimplifyOptions, SolveOptions, Status, TreeDecomposition, UndirectedGraph, solve,
+    Decomposer, DecomposerChoice, EGraph, EGraphBuilder, Extraction, GreedyInput, GreedyStatus,
+    NodeIdx, SimplifyOptions, SolveOptions, Status, TreeDecomposition, UndirectedGraph, solve,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -303,11 +303,36 @@ impl Decomposer for SingleBag {
 #[test]
 fn greedy_runs_only_when_needed() {
     let eg = load_fixture("fuzz_12");
-    // Pruning: greedy runs first and gives the bound.
+    // By default the decomposition is narrow enough to run unpruned: greedy does not run.
     let sol = solve(&eg, &SolveOptions::default()).unwrap();
+    assert_eq!(sol.status, Status::Optimal);
+    assert_eq!(sol.stats.greedy, GreedyStatus::NotRun);
+    assert!(sol.greedy.is_none() && sol.stats.pruning_bound.is_none());
+    // Pruning every attempt: greedy runs first on the input e-graph and gives the bound.
+    let sol = solve(
+        &eg,
+        &SolveOptions {
+            greedy_on: GreedyInput::Original,
+            prune_min_width: None,
+            ..SolveOptions::default()
+        },
+    )
+    .unwrap();
     assert_eq!(sol.status, Status::Optimal);
     assert_eq!(sol.stats.greedy, GreedyStatus::Found);
     assert!(sol.greedy.is_some() && sol.stats.pruning_bound.is_some());
+    // On the converted e-graph it gives the bound too, but is not mapped back.
+    let sol = solve(
+        &eg,
+        &SolveOptions {
+            prune_min_width: None,
+            ..SolveOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sol.status, Status::Optimal);
+    assert_eq!(sol.stats.greedy, GreedyStatus::Found);
+    assert!(sol.greedy.is_none() && sol.stats.pruning_bound.is_some());
     // No pruning and an optimum: greedy does not run.
     let no_prune = SolveOptions {
         prune: false,
@@ -334,13 +359,16 @@ fn greedy_runs_only_when_needed() {
 
 #[test]
 fn slow_greedy_leaves_the_dp_unpruned() {
-    // Greedy is slow on this chain (non-integer costs); the DP is not (width 1).
+    // Greedy is slow on this chain (non-integer costs); the DP is not (width 1). Greedy runs
+    // on the input e-graph before every (pruned) attempt; by default it would not run at all.
     let eg = chain(4000, 1, |i| 100.0 * i as f64 + 0.5);
     let start = Instant::now();
     let sol = solve(
         &eg,
         &SolveOptions {
             timeout: Some(Duration::from_secs(2)),
+            greedy_on: GreedyInput::Original,
+            prune_min_width: None,
             ..SolveOptions::default()
         },
     )

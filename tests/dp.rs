@@ -29,11 +29,12 @@ use egraph_tw_extraction::decompose::{
 };
 use egraph_tw_extraction::dp::{self, DpOptions, DpOutcome, Limit};
 use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
+use egraph_tw_extraction::greedy::greedy_dag;
 use egraph_tw_extraction::simplify::simplify;
 use egraph_tw_extraction::{
-    Circuit, DecomposerChoice, EGraph, Error, Gate, GoatdPolicy, NiceTreeDecomposition, NodeIdx,
-    Provenance, Reachability, Rule, Sccs, SimplifyOptions, Solution, SolveOptions, Status,
-    VertexId, solve,
+    Circuit, DecomposerChoice, EGraph, Error, Gate, GoatdPolicy, GreedyInput,
+    NiceTreeDecomposition, NodeIdx, Provenance, Reachability, Rule, Sccs, SimplifyOptions,
+    Solution, SolveOptions, Status, VertexId, solve,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -291,6 +292,8 @@ fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
             for (name, simplify) in simplifications(allow_cycles) {
                 // Random decompositions for every configuration, with and without pruning,
                 // with reachability between all true bag vertices, and with the order state.
+                // Pruning applies to every attempt (no minimum width), with greedy on the
+                // input e-graph (k = 0, 2) or on the converted one (k = 3).
                 for (k, prune, reachability) in [
                     (0, true, Reachability::Scc),
                     (1, false, Reachability::Scc),
@@ -309,6 +312,12 @@ fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
                         allow_cycles,
                         reachability,
                         prune,
+                        greedy_on: if k == 3 {
+                            GreedyInput::Converted
+                        } else {
+                            GreedyInput::Original
+                        },
+                        prune_min_width: None,
                         // Order tables can be far larger than reach tables on the wide random
                         // decompositions: cap them.
                         memory_limit: if order {
@@ -880,6 +889,7 @@ fn fixtures_are_solved_consistently() {
     for path in fixture_paths() {
         let eg = EGraph::from_path(&path).unwrap();
         let ctx = path.display().to_string();
+        let greedy_cost = greedy_dag(&eg).unwrap().dag_cost(&eg);
         let mut costs = Vec::new();
         for (simplify, decomposer) in [
             (SimplifyOptions::all(), DecomposerChoice::default()),
@@ -907,7 +917,7 @@ fn fixtures_are_solved_consistently() {
             assert_eq!(sol.status, Status::Optimal, "{ctx}");
             let ex = sol.extraction.as_ref().unwrap();
             ex.check(&eg).unwrap();
-            assert!(sol.dag_cost.unwrap() <= sol.stats.greedy_cost.unwrap() + 1e-9);
+            assert!(sol.dag_cost.unwrap() <= greedy_cost + 1e-9);
             costs.push(sol.dag_cost.unwrap());
         }
         let first = costs[0];
@@ -952,10 +962,12 @@ fn order_matches_scc_on_fixtures() {
         {
             let ctx = format!("{}, configuration {k}", path.display());
             let solve_with = |reachability| {
+                // Pruning applies to every attempt.
                 let options = SolveOptions {
                     simplify: simplify.clone(),
                     decomposer: decomposer.clone(),
                     prune,
+                    prune_min_width: None,
                     reachability,
                     ..SolveOptions::default()
                 };

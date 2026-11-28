@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::circuit::Circuit;
+use crate::circuit_to_egraph::{Converted, ConvertedStats, circuit_to_egraph};
 use crate::convert::Conversion;
 use crate::decompose::{
     self, Arboretum, Decomposer, Elimination, EliminationHeuristic, Goatd, GoatdBudget, PaceTd,
@@ -19,6 +21,7 @@ use crate::egraph::{EGraph, Extraction};
 use crate::error::{Error, Result};
 use crate::extract::{extraction_from_nodes, extraction_from_nodes_allow_cycles};
 use crate::greedy::{self, greedy_dag_until};
+use crate::memory::live_bytes;
 use crate::nice::{MAX_WIDTH, NiceTreeDecomposition};
 use crate::scc::{SccStats, Sccs};
 use crate::simplify::{SimplifyOptions, SimplifyStats, simplify};
@@ -65,7 +68,7 @@ impl fmt::Display for Status {
 /// How the greedy extraction of a [`solve`] run ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum GreedyStatus {
-    /// Greedy did not run: pruning was off and no fallback was needed.
+    /// Greedy did not run: no DP attempt needed its bound and no fallback was needed.
     #[serde(rename = "not-run")]
     NotRun,
     /// Greedy found an acyclic extraction.
@@ -81,6 +84,31 @@ pub enum GreedyStatus {
     #[serde(rename = "memory")]
     Memory,
 }
+
+/// Which e-graph greedy extraction runs on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum GreedyInput {
+    /// The input e-graph, before simplification.
+    #[serde(rename = "original")]
+    Original,
+    /// The e-graph of the simplified circuit, mapped back to the input for the fallback.
+    #[default]
+    #[serde(rename = "converted")]
+    Converted,
+}
+
+impl GreedyInput {
+    /// `original` or `converted`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GreedyInput::Original => "original",
+            GreedyInput::Converted => "converted",
+        }
+    }
+}
+
+/// The default of [`SolveOptions::prune_min_width`].
+pub const DEFAULT_PRUNE_MIN_WIDTH: usize = 10;
 
 /// Before the DP, greedy may use 1 / `GREEDY_SHARE` of the time limit.
 // Greedy usually takes milliseconds, and its bound only speeds up the DP, which needs the time.
@@ -172,6 +200,10 @@ pub struct SolveOptions {
     pub reachability: Reachability,
     /// Prune the DP with the greedy extraction's cost (otherwise greedy runs only as a fallback).
     pub prune: bool,
+    /// The e-graph greedy runs on.
+    pub greedy_on: GreedyInput,
+    /// Run DP attempts on decompositions of at most this width unpruned; `None` prunes all.
+    pub prune_min_width: Option<usize>,
     /// Overall wall-clock limit.
     pub timeout: Option<Duration>,
     /// Memory limit of the DP and of greedy extraction in bytes; `None` for no limit.
@@ -179,7 +211,7 @@ pub struct SolveOptions {
 }
 
 impl Default for SolveOptions {
-    /// All rules, adaptive goatd, acyclic, SCC reachability, pruning, 4 GiB memory limit.
+    /// All rules, adaptive goatd, acyclic, SCC reachability, pruning above width 10, 4 GiB.
     fn default() -> Self {
         Self {
             simplify: SimplifyOptions::all(),
@@ -187,6 +219,8 @@ impl Default for SolveOptions {
             allow_cycles: false,
             reachability: Reachability::Scc,
             prune: true,
+            greedy_on: GreedyInput::Converted,
+            prune_min_width: Some(DEFAULT_PRUNE_MIN_WIDTH),
             timeout: None,
             memory_limit: Some(dp::DEFAULT_MEMORY_LIMIT),
         }
@@ -240,6 +274,8 @@ pub struct DpAttempt {
     pub candidates: u64,
     /// How it ended: `optimal`, `no-solution`, `work-limit`, `deadline`, `memory` or `arena-full`.
     pub result: &'static str,
+    /// Whether it ran with a pruning bound.
+    pub pruned: bool,
     /// Wall-clock time in seconds.
     pub seconds: f64,
 }
@@ -274,6 +310,10 @@ pub struct StageTimes {
     pub greedy: f64,
     /// Greedy extraction run afterwards for the fallback.
     pub fallback: f64,
+    /// Simplified circuit to e-graph, for greedy on the converted e-graph.
+    pub greedy_convert: f64,
+    /// Mapping the greedy fallback back to the input e-graph and checking it.
+    pub greedy_map_back: f64,
     /// E-graph to circuit.
     pub convert: f64,
     /// Simplification.
@@ -309,10 +349,18 @@ pub struct SolveStats {
     pub egraph: EGraphStats,
     /// How greedy extraction ended.
     pub greedy: GreedyStatus,
-    /// The DAG cost of the greedy extraction, if greedy found one.
+    /// The e-graph greedy ran on.
+    pub greedy_input: GreedyInput,
+    /// The DAG cost on the input e-graph of [`Solution::greedy`], if set.
     pub greedy_cost: Option<f64>,
-    /// The pruning bound given to the DP, if pruning was on and greedy found an extraction.
+    /// The DAG cost of greedy's extraction of the converted e-graph, if greedy found one there.
+    pub greedy_converted_cost: Option<f64>,
+    /// The size of the converted e-graph, if it was built.
+    pub greedy_converted: Option<ConvertedStats>,
+    /// The pruning bound of the last DP attempt (or, with no minimum width, greedy's bound).
     pub pruning_bound: Option<f64>,
+    /// The width up to which DP attempts ran unpruned.
+    pub prune_min_width: Option<usize>,
     /// Simplification: sizes before and after, per-rule statistics.
     pub simplify: Option<SimplifyStats>,
     /// SCCs of the simplified circuit.
@@ -340,7 +388,7 @@ pub struct Solution {
     pub dag_cost: Option<f64>,
     /// The tree cost of [`extraction`](Self::extraction) (infinite if it is cyclic).
     pub tree_cost: Option<f64>,
-    /// The greedy DAG extraction (the pruning bound or the fallback), if greedy found one.
+    /// The greedy extraction of the input e-graph (from the converted one only as the fallback).
     pub greedy: Option<Extraction>,
     /// Statistics.
     pub stats: SolveStats,
@@ -386,6 +434,141 @@ impl Greedy {
     }
 }
 
+/// Greedy extraction in [`solve`]: its input, its last run and the converted e-graph, if built.
+struct GreedyStage<'a> {
+    /// The input e-graph of [`solve`].
+    egraph: &'a EGraph,
+    input: GreedyInput,
+    allow_cycles: bool,
+    memory_limit: Option<usize>,
+    /// The last run.
+    run: Greedy,
+    /// The DAG cost of the last run's extraction on the e-graph it ran on.
+    cost: Option<f64>,
+    /// The converted e-graph, once built.
+    converted: Option<Converted>,
+}
+
+impl<'a> GreedyStage<'a> {
+    fn new(egraph: &'a EGraph, options: &SolveOptions) -> Self {
+        Self {
+            egraph,
+            input: options.greedy_on,
+            allow_cycles: options.allow_cycles,
+            memory_limit: options.memory_limit,
+            run: Greedy::NOT_RUN,
+            cost: None,
+            converted: None,
+        }
+    }
+
+    fn has_run(&self) -> bool {
+        self.run.status != GreedyStatus::NotRun
+    }
+
+    /// The pruning bound from greedy's cost, if it found an extraction.
+    fn bound(&self) -> Option<f64> {
+        self.cost.map(pruning_bound)
+    }
+
+    /// Runs greedy within `deadline` and the memory limit, adding its time to `time`. On the
+    /// converted e-graph, `circuit` (the simplified circuit) is converted first, once, adding
+    /// that time to `convert_time`; without a circuit, greedy does not run.
+    fn run(
+        &mut self,
+        circuit: Option<&Circuit>,
+        deadline: Option<Instant>,
+        time: &mut f64,
+        convert_time: &mut f64,
+    ) -> Result<()> {
+        let input = match self.input {
+            GreedyInput::Original => self.egraph,
+            GreedyInput::Converted => {
+                let Some(circuit) = circuit else {
+                    return Ok(());
+                };
+                if self.converted.is_none() {
+                    // The conversion cannot be interrupted; it is linear in the circuit, but
+                    // it is not started above the memory limit (greedy would stop there).
+                    if self
+                        .memory_limit
+                        .is_some_and(|l| live_bytes().is_some_and(|b| b > l))
+                    {
+                        self.set(Greedy {
+                            status: GreedyStatus::Memory,
+                            extraction: None,
+                        });
+                        return Ok(());
+                    }
+                    let t = Instant::now();
+                    let converted = circuit_to_egraph(circuit);
+                    *convert_time += secs(t);
+                    match converted {
+                        Ok(c) => self.converted = Some(c),
+                        // Fixing input-less OR gates to false reached the root, so there is
+                        // no extraction at all (the simplifier never produces such gates).
+                        Err(Error::Unsatisfiable) => {
+                            self.set(Greedy {
+                                status: GreedyStatus::NoExtraction,
+                                extraction: None,
+                            });
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                &self.converted.as_ref().expect("converted above").egraph
+            }
+        };
+        let run = Greedy::run(input, deadline, self.memory_limit, time);
+        self.cost = run.extraction.as_ref().map(|e| e.dag_cost(input));
+        self.run = run;
+        Ok(())
+    }
+
+    fn set(&mut self, run: Greedy) {
+        self.cost = None;
+        self.run = run;
+    }
+
+    /// Maps greedy's extraction `ex` of the converted e-graph back to the input e-graph and
+    /// checks that it is valid and costs no more than `ex`.
+    fn map_back(&self, ex: &Extraction) -> Result<Extraction> {
+        let converted = self
+            .converted
+            .as_ref()
+            .expect("greedy ran on the converted e-graph");
+        let mapped = converted
+            .map_back(self.egraph, ex, self.allow_cycles)
+            .ok_or_else(|| {
+                Error::Internal(
+                    "the roots are not derivable from the e-nodes of greedy's extraction of \
+                     the converted e-graph"
+                        .into(),
+                )
+            })?;
+        let checked = if self.allow_cycles {
+            mapped.check_allow_cycles(self.egraph)
+        } else {
+            mapped.check(self.egraph)
+        };
+        checked.map_err(|e| {
+            Error::Internal(format!(
+                "the mapped-back greedy extraction fails its check: {e}"
+            ))
+        })?;
+        let cost = mapped.dag_cost(self.egraph);
+        let converted_cost = self.cost.expect("an extraction has a cost");
+        if cost > pruning_bound(converted_cost) {
+            return Err(Error::Internal(format!(
+                "the mapped-back greedy extraction costs {cost}, more than its {converted_cost} \
+                 on the converted e-graph"
+            )));
+        }
+        Ok(mapped)
+    }
+}
+
 /// Computes an optimal acyclic extraction of `egraph`.
 pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     let start = Instant::now();
@@ -398,8 +581,12 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
         prune: options.prune,
         egraph: EGraphStats::of(egraph),
         greedy: GreedyStatus::NotRun,
+        greedy_input: options.greedy_on,
         greedy_cost: None,
+        greedy_converted_cost: None,
+        greedy_converted: None,
         pruning_bound: None,
+        prune_min_width: options.prune_min_width,
         simplify: None,
         sccs: None,
         decomposition: None,
@@ -411,8 +598,10 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     let finish = |status: Status,
                   mut stats: SolveStats,
                   mut times: StageTimes,
-                  mut greedy: Greedy,
-                  extraction: Option<Extraction>| {
+                  mut greedy: GreedyStage<'_>,
+                  circuit: Option<&Circuit>,
+                  extraction: Option<Extraction>|
+     -> Result<Solution> {
         // Without an optimum, the greedy extraction is the fallback: run greedy if it has not
         // run or stopped at its deadline, until the overall deadline. (An infeasible e-graph
         // has nothing to fall back on, and a run that hit the memory limit would hit it again.)
@@ -420,41 +609,77 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
             status,
             Status::Timeout | Status::WidthTooLarge | Status::OutOfMemory
         );
-        if fallback && matches!(greedy.status, GreedyStatus::NotRun | GreedyStatus::Deadline) {
-            greedy = Greedy::run(egraph, deadline, options.memory_limit, &mut times.fallback);
+        if fallback
+            && matches!(
+                greedy.run.status,
+                GreedyStatus::NotRun | GreedyStatus::Deadline
+            )
+        {
+            greedy.run(
+                circuit,
+                deadline,
+                &mut times.fallback,
+                &mut times.greedy_convert,
+            )?;
         }
-        stats.greedy = greedy.status;
-        stats.greedy_cost = greedy.extraction.as_ref().map(|g| g.dag_cost(egraph));
+        stats.greedy = greedy.run.status;
+        stats.greedy_converted = greedy.converted.as_ref().map(|c| c.stats);
+        let greedy_extraction = match greedy.input {
+            GreedyInput::Original => {
+                stats.greedy_cost = greedy.cost;
+                greedy.run.extraction.take()
+            }
+            GreedyInput::Converted => {
+                stats.greedy_converted_cost = greedy.cost;
+                match &greedy.run.extraction {
+                    Some(ex) if fallback => {
+                        let t = Instant::now();
+                        let mapped = greedy.map_back(ex)?;
+                        times.greedy_map_back = secs(t);
+                        stats.greedy_cost = Some(mapped.dag_cost(egraph));
+                        Some(mapped)
+                    }
+                    _ => None,
+                }
+            }
+        };
         times.total = secs(start);
         stats.status = status;
         stats.times = times;
         let dag_cost = extraction.as_ref().map(|e| e.dag_cost(egraph));
         let tree_cost = extraction.as_ref().map(|e| e.tree_cost(egraph));
-        Solution {
+        Ok(Solution {
             status,
             extraction,
             dag_cost,
             tree_cost,
-            greedy: greedy.extraction,
+            greedy: greedy_extraction,
             stats,
-        }
+        })
     };
 
-    // 1. Greedy upper bound, within its share of the time limit.
-    let greedy = if options.prune {
-        let greedy_deadline = options.timeout.map(|t| start + t / GREEDY_SHARE);
-        Greedy::run(
-            egraph,
-            greedy_deadline,
-            options.memory_limit,
-            &mut times.greedy,
-        )
-    } else {
-        Greedy::NOT_RUN
+    // 1. Greedy upper bound, within its share of the time limit. If every DP attempt is
+    // pruned, it runs here on the input e-graph, or after simplification on the converted
+    // one; with a minimum width, before the first DP attempt above it.
+    let mut greedy = GreedyStage::new(egraph, options);
+    let greedy_first = options.prune && options.prune_min_width.is_none();
+    // The deadline of a greedy run for the bound that starts now.
+    let share = || {
+        options.timeout.map(|t| {
+            let d = Instant::now() + t / GREEDY_SHARE;
+            deadline.map_or(d, |e| d.min(e))
+        })
     };
-    let greedy_cost = greedy.extraction.as_ref().map(|g| g.dag_cost(egraph));
-    let bound = greedy_cost.map(pruning_bound);
-    stats.pruning_bound = bound;
+    if greedy_first && options.greedy_on == GreedyInput::Original {
+        let greedy_deadline = options.timeout.map(|t| start + t / GREEDY_SHARE);
+        greedy.run(
+            None,
+            greedy_deadline,
+            &mut times.greedy,
+            &mut times.greedy_convert,
+        )?;
+        stats.pruning_bound = greedy.bound();
+    }
 
     // 2. Convert.
     let t = Instant::now();
@@ -469,9 +694,20 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
         Ok(s) => stats.simplify = Some(s),
         Err(Error::Unsatisfiable) => {
             return consistent_infeasible(options, &greedy)
-                .map(|()| finish(Status::Infeasible, stats, times, greedy, None));
+                .and_then(|()| finish(Status::Infeasible, stats, times, greedy, None, None));
         }
         Err(e) => return Err(e),
+    }
+
+    // Greedy on the converted e-graph of the simplified circuit.
+    if greedy_first && options.greedy_on == GreedyInput::Converted {
+        greedy.run(
+            Some(&circuit),
+            share(),
+            &mut times.greedy,
+            &mut times.greedy_convert,
+        )?;
+        stats.pruning_bound = greedy.bound();
     }
 
     // 4. SCCs.
@@ -500,6 +736,8 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     let mut best: Option<TreeDecomposition> = None;
     // Whether `best` is the fast path's decomposition.
     let mut best_is_quick = false;
+    // The pruning bound of the last DP attempt.
+    let mut bound = None;
     let final_attempt = loop {
         let t = Instant::now();
         let quick = schedule.at_fast_path();
@@ -548,6 +786,24 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
         let attempt = if td.width() > MAX_WIDTH {
             Attempt::WidthTooLarge
         } else {
+            // Pruning: always (with greedy's bound, if it found an extraction), or with a
+            // minimum width only above it, running greedy before the first such attempt.
+            bound = if !options.prune || options.prune_min_width.is_some_and(|w| td.width() <= w) {
+                None
+            } else {
+                if !greedy.has_run() {
+                    greedy.run(
+                        Some(&circuit),
+                        share(),
+                        &mut times.greedy,
+                        &mut times.greedy_convert,
+                    )?;
+                }
+                greedy.bound()
+            };
+            if options.prune_min_width.is_some() {
+                stats.pruning_bound = bound;
+            }
             let t = Instant::now();
             let nice = NiceTreeDecomposition::new(&graph, td, circuit.root().0)?;
             dstats.nice_bags = nice.num_bags();
@@ -578,6 +834,7 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
                     DpOutcome::Incomplete(Limit::Work) => "work-limit",
                 },
                 seconds: secs(t),
+                pruned: bound.is_some(),
             });
             Attempt::Dp(result)
         };
@@ -606,7 +863,14 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
     drop((best, sccs, graph));
     let result = match final_attempt {
         Attempt::WidthTooLarge => {
-            return Ok(finish(Status::WidthTooLarge, stats, times, greedy, None));
+            return finish(
+                Status::WidthTooLarge,
+                stats,
+                times,
+                greedy,
+                Some(&circuit),
+                None,
+            );
         }
         Attempt::Dp(result) => result,
     };
@@ -622,8 +886,16 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
                     "the DP found no solution within the greedy bound".into(),
                 ));
             }
-            return consistent_infeasible(options, &greedy)
-                .map(|()| finish(Status::Infeasible, stats, times, greedy, None));
+            return consistent_infeasible(options, &greedy).and_then(|()| {
+                finish(
+                    Status::Infeasible,
+                    stats,
+                    times,
+                    greedy,
+                    Some(&circuit),
+                    None,
+                )
+            });
         }
         DpOutcome::Incomplete(limit) => {
             stats.dp_limit = Some(limit);
@@ -636,7 +908,7 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
                     ));
                 }
             };
-            return Ok(finish(status, stats, times, greedy, None));
+            return finish(status, stats, times, greedy, Some(&circuit), None);
         }
     };
 
@@ -671,26 +943,28 @@ pub fn solve(egraph: &EGraph, options: &SolveOptions) -> Result<Solution> {
             "the extraction costs {dag_cost}, but the DP's optimum is {dp_cost}"
         )));
     }
-    if let Some(g) = greedy_cost
+    // Greedy's cost (on the e-graph it ran on, which has the same optimum) bounds the optimum.
+    if let Some(g) = greedy.cost
         && dag_cost > pruning_bound(g)
     {
         return Err(Error::Internal(format!(
             "the optimum {dag_cost} is worse than the greedy cost {g}"
         )));
     }
-    if greedy.found_none() && !options.allow_cycles {
+    if greedy.run.found_none() && !options.allow_cycles {
         return Err(Error::Internal(
             "greedy found no acyclic extraction, but the DP did".into(),
         ));
     }
     times.check = secs(t);
-    Ok(finish(
+    finish(
         Status::Optimal,
         stats,
         times,
         greedy,
+        Some(&circuit),
         Some(extraction),
-    ))
+    )
 }
 
 /// Runs the simplification rules of `options` on `circuit`, stopping at `deadline`.
@@ -817,8 +1091,8 @@ pub fn decompose_only(egraph: &EGraph, options: &SolveOptions) -> Result<Decompo
 /// In acyclic mode, greedy finds an extraction exactly when one exists, so an infeasible
 /// verdict with a greedy extraction is a bug. (With cycles allowed, greedy, which is acyclic,
 /// may fail while a cyclic extraction exists, but not the other way round.)
-fn consistent_infeasible(options: &SolveOptions, greedy: &Greedy) -> Result<()> {
-    if greedy.extraction.is_some() {
+fn consistent_infeasible(options: &SolveOptions, greedy: &GreedyStage<'_>) -> Result<()> {
+    if greedy.run.extraction.is_some() {
         let mode = if options.allow_cycles { "" } else { "acyclic " };
         return Err(Error::Internal(format!(
             "reported infeasible, but greedy found an {mode}extraction"

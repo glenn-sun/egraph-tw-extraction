@@ -12,9 +12,9 @@ use egraph_tw_extraction::decompose::{EliminationHeuristic, pace};
 use egraph_tw_extraction::memory::{self, CountingAllocator};
 use egraph_tw_extraction::simplify::simplify;
 use egraph_tw_extraction::{
-    Conversion, DecomposeReport, DecomposerChoice, EGraph, Extraction, GoatdPolicy, Reachability,
-    SimplifyOptions, Solution, SolveOptions, SolveStats, Status, UndirectedGraph, decompose_only,
-    solve,
+    Conversion, DecomposeReport, DecomposerChoice, EGraph, Extraction, GoatdPolicy, GreedyInput,
+    Reachability, SimplifyOptions, Solution, SolveOptions, SolveStats, Status, UndirectedGraph,
+    decompose_only, solve,
 };
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -44,6 +44,10 @@ OPTIONS:
     --rules <LIST>          Comma-separated simplification rules (names or 1-7), all or none
     --allow-cycles          Allow cyclic extractions
     --no-prune              Do not prune the DP with the greedy upper bound
+    --greedy-on <G>         Greedy's e-graph: converted (default; the simplified circuit's)
+                            or original
+    --prune-min-width <W>   Prune only DP attempts of width above W (default 10), or none
+                            to prune all
     --reach <R>             DP acyclicity state: scc (default), all or order
     --timeout <S>           Stop after S seconds
     --memory-limit <MB>     Heap limit in MiB (default 4096; 0 for none)
@@ -105,6 +109,8 @@ fn parse_args() -> Result<Option<Args>> {
     let rules: Option<String> = args.opt_value_from_str("--rules")?;
     let allow_cycles = args.contains("--allow-cycles");
     let no_prune = args.contains("--no-prune");
+    let greedy_on: Option<String> = args.opt_value_from_str("--greedy-on")?;
+    let prune_min_width: Option<String> = args.opt_value_from_str("--prune-min-width")?;
     let reach: Option<String> = args.opt_value_from_str("--reach")?;
     let decompose_only = args.contains("--decompose-only");
     let timeout: Option<String> = args.opt_value_from_str("--timeout")?;
@@ -157,6 +163,20 @@ fn parse_args() -> Result<Option<Args>> {
         Some("order") => Reachability::Order,
         Some(r) => bail!("unknown --reach {r:?} (expected scc, all or order)"),
     };
+    let greedy_on = match greedy_on.as_deref() {
+        None | Some("converted") => GreedyInput::Converted,
+        Some("original") => GreedyInput::Original,
+        Some(g) => bail!("unknown --greedy-on {g:?} (expected converted or original)"),
+    };
+    let prune_min_width =
+        match prune_min_width.as_deref() {
+            None => SolveOptions::default().prune_min_width,
+            Some(_) if no_prune => bail!("--prune-min-width and --no-prune cannot be combined"),
+            Some("none") => None,
+            Some(w) => Some(w.parse().map_err(|_| {
+                anyhow!("invalid --prune-min-width {w:?} (expected a width or none)")
+            })?),
+        };
     if decompose_only && out.is_some() {
         bail!("--decompose-only writes no extraction; use --stats instead of --out");
     }
@@ -181,6 +201,8 @@ fn parse_args() -> Result<Option<Args>> {
             allow_cycles,
             reachability,
             prune: !no_prune,
+            greedy_on,
+            prune_min_width,
             timeout: timeout.as_deref().map(parse_seconds).transpose()?,
             memory_limit,
         },

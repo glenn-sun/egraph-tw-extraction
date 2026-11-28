@@ -4,7 +4,9 @@
 
 use egraph_tw_extraction::greedy::{Limit, greedy_dag_until};
 use egraph_tw_extraction::memory::{self, CountingAllocator};
-use egraph_tw_extraction::{EGraph, EGraphBuilder, GreedyStatus, SolveOptions, Status, solve};
+use egraph_tw_extraction::{
+    EGraph, EGraphBuilder, GreedyInput, GreedyStatus, SolveOptions, Status, solve,
+};
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
@@ -49,10 +51,12 @@ fn greedy_stops_at_the_memory_limit() {
         "peak heap {peak} with a limit of {limit}"
     );
 
-    // In the pipeline, greedy stops the same way (it needs about 20 MiB here) and the DP runs
-    // without a bound, under the same limit.
+    // In the pipeline, greedy on the input e-graph stops the same way (it needs about 20 MiB
+    // here) and the DP runs without a bound, under the same limit.
     let options = SolveOptions {
         memory_limit: Some(memory::live_bytes().unwrap() + (16 << 20)),
+        greedy_on: GreedyInput::Original,
+        prune_min_width: None,
         ..SolveOptions::default()
     };
     let sol = solve(&eg, &options).unwrap();

@@ -196,6 +196,9 @@ fn options_are_accepted() {
         ],
         vec!["--allow-cycles"],
         vec!["--allow-cycles", "--reach", "order"],
+        vec!["--greedy-on", "original"],
+        vec!["--prune-min-width", "none"],
+        vec!["--prune-min-width", "0", "--greedy-on", "original"],
     ] {
         let out = scratch("options.out.json");
         let mut args = vec![input, "--out", out.to_str().unwrap(), "-q"];
@@ -423,9 +426,14 @@ fn timeout_bounds_greedy() {
     write_chain(&input, 4000);
     let out = scratch("chain.out.json");
     let stats = scratch("chain.stats.json");
+    // Greedy on the input e-graph, before every (pruned) DP attempt.
     let start = std::time::Instant::now();
     let o = run(&[
         input.to_str().unwrap(),
+        "--greedy-on",
+        "original",
+        "--prune-min-width",
+        "none",
         "--timeout",
         "1",
         "--out",
@@ -447,22 +455,26 @@ fn timeout_bounds_greedy() {
     assert_eq!(s["greedy"], "deadline");
     assert!(s["greedy_cost"].is_null() && s["pruning_bound"].is_null());
     assert!(s["times"]["greedy"].as_f64().unwrap() < 0.5);
-    // Without pruning, greedy does not run at all.
-    let o = run(&[
-        input.to_str().unwrap(),
-        "--no-prune",
-        "--timeout",
-        "1",
-        "--stats",
-        stats.to_str().unwrap(),
-        "-q",
-    ]);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let s = read_json(&stats);
-    assert_eq!(
-        (s["status"].as_str(), s["greedy"].as_str()),
-        (Some("optimal"), Some("not-run"))
-    );
+    // Without pruning, and by default (width 1 runs unpruned), greedy does not run at all.
+    for extra in [vec!["--no-prune"], vec![]] {
+        let mut args = vec![
+            input.to_str().unwrap(),
+            "--timeout",
+            "1",
+            "--stats",
+            stats.to_str().unwrap(),
+            "-q",
+        ];
+        args.extend(&extra);
+        let o = run(&args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let s = read_json(&stats);
+        assert_eq!(
+            (s["status"].as_str(), s["greedy"].as_str()),
+            (Some("optimal"), Some("not-run")),
+            "{extra:?}"
+        );
+    }
 }
 
 #[test]
