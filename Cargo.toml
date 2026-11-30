@@ -1,13 +1,12 @@
 [package]
 name = "egraph-tw-extraction"
-version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Glenn Sun"]
 license = "MIT OR Apache-2.0"
-description = "Optimal acyclic e-graph extraction via treewidth-based dynamic programming"
+description = "Optimal e-graph extraction via dynamic programming over tree decompositions"
 repository = "https://github.com/glenn-sun/egraph-tw-extraction"
-keywords = ["e-graph", "extraction", "treewidth", "equality-saturation"]
+keywords = ["e-graph", "egraph", "extraction", "treewidth", "equality-saturation"]
 categories = ["algorithms", "compilers"]
 
 [lib]
@@ -32,8 +31,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 smallvec = { version = "1.13", features = ["union", "const_generics"] }
 thiserror = "2"
 
-# The tree decomposition backends are slow without optimization; optimize them in test and
-# debug builds too.
 [profile.dev.package.goatd]
 opt-level = 3
 debug-assertions = false
@@ -41,7 +38,5 @@ debug-assertions = false
 [profile.dev.package.arboretum-td]
 opt-level = 3
 
-# The randomized test sweeps run the whole pipeline tens of thousands of times; light
-# optimization makes them several times faster while keeping debug assertions.
 [profile.test]
 opt-level = 1

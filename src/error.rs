@@ -56,6 +56,10 @@ pub enum Error {
     #[error("invalid extraction: {0}")]
     InvalidExtraction(#[from] CheckError),
 
+    /// A solution of an exported problem is malformed or does not give an extraction.
+    #[error("invalid solution: {0}")]
+    InvalidSolution(String),
+
     /// The problem has no satisfying acyclic solution.
     #[error("no acyclic extraction exists")]
     Unsatisfiable,

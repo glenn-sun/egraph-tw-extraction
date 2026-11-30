@@ -1,20 +1,17 @@
-//! Integration tests of the command-line interface on the fixtures.
+//! Integration tests of the command-line interface.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use common::{GYM, fractional_egraphs, gym_path};
 use egraph_tw_extraction::decompose::{Decomposer, Goatd, TreeDecomposition, pace};
 use egraph_tw_extraction::{EGraph, Extraction, SolveOptions, solve};
 use serde_json::Value;
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_egraph-tw-extraction"))
-}
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(format!("{name}.json"))
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -35,23 +32,22 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-const FIXTURES: &[&str] = &[
-    "egg_integ_one",
-    "egg_integ_sin",
-    "egg_lambda_if_simple",
-    "egg_lambda_under",
-    "egg_math_diff_same",
-    "egg_math_simplify_const",
-    "fuzz_7",
-    "fuzz_10",
-    "fuzz_11",
-    "fuzz_12",
-];
+/// The e-graphs of `common::small_egraphs`, as files.
+fn inputs() -> Vec<(String, PathBuf)> {
+    let gym = GYM
+        .iter()
+        .map(|&(name, _)| (name.replace('/', "_"), gym_path(name)));
+    let fractional = fractional_egraphs().into_iter().map(|(name, eg)| {
+        let path = scratch(&format!("{name}.json"));
+        std::fs::write(&path, eg.to_json_string()).unwrap();
+        (name, path)
+    });
+    gym.chain(fractional).collect()
+}
 
 #[test]
-fn solves_fixtures_in_extraction_gym_format() {
-    for &name in FIXTURES {
-        let input = fixture(name);
+fn solves_in_extraction_gym_format() {
+    for (name, input) in inputs() {
         let out = scratch(&format!("{name}.out.json"));
         let stats = scratch(&format!("{name}.stats.json"));
         let o = run(&[
@@ -96,7 +92,6 @@ fn solves_fixtures_in_extraction_gym_format() {
 
         let s = read_json(&stats);
         assert_eq!(s["status"], "optimal");
-        assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
         for key in ["simplify", "sccs", "decomposition", "dp", "times"] {
             assert!(s[key].is_object(), "{name}: stats lack {key}");
         }
@@ -104,7 +99,7 @@ fn solves_fixtures_in_extraction_gym_format() {
         assert!(s["decomposition"]["width"].is_u64());
         assert!(s["decomposition"]["joins"].is_u64());
         assert!(s["dp"]["max_states"].is_u64() && s["dp"]["total_states"].is_u64());
-        check_bag_states(&s, name);
+        check_bag_states(&s, &name);
         // The binary counts its heap, so the memory limit is checked against it.
         assert!(s["dp"]["peak_heap_bytes"].is_u64());
         assert!(s["times"]["dp"].is_f64() && s["times"]["total"].is_f64());
@@ -134,45 +129,14 @@ fn check_bag_states(s: &Value, ctx: &str) {
 }
 
 #[test]
-fn reach_order_is_accepted_and_bag_states_are_reported() {
-    for &name in FIXTURES {
-        let input = fixture(name);
-        let mut costs = Vec::new();
-        for reach in ["scc", "order"] {
-            let out = scratch(&format!("{name}.{reach}.out.json"));
-            let stats = scratch(&format!("{name}.{reach}.stats.json"));
-            let o = run(&[
-                input.to_str().unwrap(),
-                "--reach",
-                reach,
-                "--out",
-                out.to_str().unwrap(),
-                "--stats",
-                stats.to_str().unwrap(),
-                "-q",
-            ]);
-            assert!(
-                o.status.success(),
-                "{name} {reach}: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            let s = read_json(&stats);
-            assert_eq!(s["status"], "optimal", "{name} {reach}");
-            assert_eq!(s["reachability"], reach, "{name}");
-            check_bag_states(&s, &format!("{name} {reach}"));
-            costs.push(read_json(&out)["dag"].as_f64().unwrap());
-        }
-        assert!(
-            (costs[0] - costs[1]).abs() <= 1e-9 * costs[0].abs().max(1.0),
-            "{name}: {costs:?}"
-        );
+fn options_are_accepted() {
+    // Greedy is not optimal on the first; the second is cyclic.
+    for name in ["dummy_examples/choice", "egg/diff_power_simple"] {
+        check_options(gym_path(name).to_str().unwrap());
     }
 }
 
-#[test]
-fn options_are_accepted() {
-    let input = fixture("fuzz_10");
-    let input = input.to_str().unwrap();
+fn check_options(input: &str) {
     let mut costs = Vec::new();
     for extra in [
         vec!["--no-simplify"],
@@ -184,21 +148,10 @@ fn options_are_accepted() {
         vec!["--decomposer", "min-degree"],
         vec!["--no-prune", "--timeout", "100", "--memory-limit", "1000"],
         vec!["--memory-limit", "0"],
-        vec!["--reach", "all"],
-        vec!["--reach", "all", "--decomposer", "arboretum", "--no-prune"],
-        vec!["--reach", "order"],
-        vec![
-            "--reach",
-            "order",
-            "--decomposer",
-            "arboretum",
-            "--no-prune",
-        ],
+        vec!["--decomposer", "arboretum", "--no-prune"],
         vec!["--allow-cycles"],
-        vec!["--allow-cycles", "--reach", "order"],
-        vec!["--greedy-on", "original"],
         vec!["--prune-min-width", "none"],
-        vec!["--prune-min-width", "0", "--greedy-on", "original"],
+        vec!["--prune-min-width", "0"],
     ] {
         let out = scratch("options.out.json");
         let mut args = vec![input, "--out", out.to_str().unwrap(), "-q"];
@@ -234,8 +187,8 @@ fn options_are_accepted() {
 
 #[test]
 fn pace_decompositions_round_trip_through_write_gr() {
-    let input = fixture("fuzz_12");
-    let gr = scratch("fuzz_12.gr");
+    let input = gym_path("egg/diff_power_simple");
+    let gr = scratch("pace.gr");
     let o = run(&[
         input.to_str().unwrap(),
         "--write-gr",
@@ -247,14 +200,15 @@ fn pace_decompositions_round_trip_through_write_gr() {
 
     // A good decomposition from goatd, as an external solver would write it.
     let td = Goatd::default().decompose(&graph).unwrap();
-    let good = scratch("fuzz_12.td");
+    let good = scratch("good.td");
     pace::write_td(
         &td,
         graph.num_vertices(),
         std::fs::File::create(&good).unwrap(),
     )
     .unwrap();
-    let out = scratch("fuzz_12.pace.out.json");
+    let out = scratch("pace.out.json");
+    let stats = scratch("pace.stats.json");
     let decomposer = format!("pace:{}", good.display());
     let o = run(&[
         input.to_str().unwrap(),
@@ -262,13 +216,18 @@ fn pace_decompositions_round_trip_through_write_gr() {
         &decomposer,
         "--out",
         out.to_str().unwrap(),
+        "--stats",
+        stats.to_str().unwrap(),
     ]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(read_json(&out)["status"], "optimal");
+    let d = &read_json(&stats)["decomposition"];
+    assert_eq!(d["graph_vertices"], graph.num_vertices());
+    assert_eq!(d["width"], td.width());
 
     // One bag with all vertices of the unsimplified circuit is too wide for the DP: exit code
     // 12, greedy fallback.
-    let raw_gr = scratch("fuzz_12.raw.gr");
+    let raw_gr = scratch("pace.raw.gr");
     let o = run(&[
         input.to_str().unwrap(),
         "--no-simplify",
@@ -304,7 +263,7 @@ fn pace_decompositions_round_trip_through_write_gr() {
 
     // A decomposition of a different graph is an error.
     let o = run(&[
-        fixture("fuzz_7").to_str().unwrap(),
+        gym_path("egg/math_simplify_add").to_str().unwrap(),
         "--decomposer",
         &format!("pace:{}", good.display()),
     ]);
@@ -313,36 +272,25 @@ fn pace_decompositions_round_trip_through_write_gr() {
 
 #[test]
 fn exit_codes() {
-    let fuzz = fixture("fuzz_10");
-    let fuzz = fuzz.to_str().unwrap();
+    let input = gym_path("egg/diff_power_simple");
+    let input = input.to_str().unwrap();
     assert!(run(&["--help"]).status.success());
-    let v = run(&["--version"]);
-    assert!(v.status.success());
-    assert!(
-        String::from_utf8(v.stdout)
-            .unwrap()
-            .contains(env!("CARGO_PKG_VERSION"))
-    );
     // Usage errors.
     assert_eq!(run(&[]).status.code(), Some(2));
-    assert_eq!(run(&[fuzz, "--bogus"]).status.code(), Some(2));
-    assert_eq!(run(&[fuzz, "--decomposer", "magic"]).status.code(), Some(2));
+    assert_eq!(run(&[input, "--bogus"]).status.code(), Some(2));
     assert_eq!(
-        run(&[fuzz, "--decomposer", "arboretum", "--no-fast-path"])
+        run(&[input, "--decomposer", "magic"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&[input, "--decomposer", "arboretum", "--no-fast-path"])
             .status
             .code(),
         Some(2)
     );
-    assert_eq!(run(&[fuzz, "--rules", "9"]).status.code(), Some(2));
-    assert_eq!(run(&[fuzz, "--reach", "some"]).status.code(), Some(2));
+    assert_eq!(run(&[input, "--rules", "9"]).status.code(), Some(2));
     assert_eq!(
-        run(&[fuzz, "--decompose-only", "--out", "x.json"])
-            .status
-            .code(),
-        Some(2)
-    );
-    assert_eq!(
-        run(&[fuzz, "--no-simplify", "--rules", "1"]).status.code(),
+        run(&[input, "--no-simplify", "--rules", "1"]).status.code(),
         Some(2)
     );
     // A missing input file.
@@ -350,7 +298,7 @@ fn exit_codes() {
 
     // Timeout and memory limit: distinct codes, greedy fallback marked as such.
     let out = scratch("limits.out.json");
-    let o = run(&[fuzz, "--timeout", "0", "--out", out.to_str().unwrap()]);
+    let o = run(&[input, "--timeout", "0", "--out", out.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(11));
     let r = read_json(&out);
     assert_eq!(
@@ -358,7 +306,7 @@ fn exit_codes() {
         (Some("timeout"), Some(true))
     );
     let o = run(&[
-        fuzz,
+        input,
         "--memory-limit",
         "0.0001",
         "--out",
@@ -426,12 +374,10 @@ fn timeout_bounds_greedy() {
     write_chain(&input, 4000);
     let out = scratch("chain.out.json");
     let stats = scratch("chain.stats.json");
-    // Greedy on the input e-graph, before every (pruned) DP attempt.
+    // Greedy before every (pruned) DP attempt.
     let start = std::time::Instant::now();
     let o = run(&[
         input.to_str().unwrap(),
-        "--greedy-on",
-        "original",
         "--prune-min-width",
         "none",
         "--timeout",
@@ -478,29 +424,21 @@ fn timeout_bounds_greedy() {
 }
 
 #[test]
-fn decompose_only_reports_sizes_and_widths() {
-    let input = fixture("fuzz_10");
+fn stats_report_sizes_and_widths() {
+    let input = gym_path("egg/diff_power_simple");
     let input = input.to_str().unwrap();
-    let mut widths = Vec::new();
     for extra in [
         vec!["--no-simplify", "--decomposer", "arboretum"],
         vec!["--decomposer", "arboretum"],
         vec!["--goatd-budget", "0.002"],
         vec![],
     ] {
-        let stats = scratch("decompose-only.stats.json");
-        let mut args = vec![
-            input,
-            "--decompose-only",
-            "--stats",
-            stats.to_str().unwrap(),
-        ];
+        let stats = scratch("sizes.stats.json");
+        let mut args = vec![input, "-q", "--stats", stats.to_str().unwrap()];
         args.extend(&extra);
         let o = run(&args);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let s = read_json(&stats);
-        assert_eq!(s["mode"], "decompose-only");
-        assert_eq!(s["infeasible"], false);
         let (before, after) = (&s["simplify"]["before"], &s["simplify"]["after"]);
         let d = &s["decomposition"];
         assert_eq!(d["graph_vertices"], after["vertices"]);
@@ -510,36 +448,19 @@ fn decompose_only_reports_sizes_and_widths() {
             assert!(after["vertices"].as_u64() < before["vertices"].as_u64());
         }
         let runs = d["runs"].as_array().unwrap();
-        // The adaptive goatd policy runs every budget, from 1 ms to 1 s.
+        if extra.is_empty() {
+            assert_eq!(runs[0]["backend"], "min-fill");
+        } else {
+            assert_eq!(runs.len(), 1, "{extra:?}");
+        }
         assert_eq!(
-            runs.len(),
-            if extra.is_empty() { 4 } else { 1 },
-            "{extra:?}"
+            d["width"].as_u64(),
+            runs.iter().map(|r| r["width"].as_u64().unwrap()).min()
         );
-        let width = d["width"].as_u64().unwrap();
         assert_eq!(
-            width,
-            runs.iter()
-                .map(|r| r["width"].as_u64().unwrap())
-                .min()
-                .unwrap()
+            d["width"],
+            s["dp_attempts"].as_array().unwrap().last().unwrap()["width"]
         );
         assert!(d["nice_bags"].as_u64().unwrap() > 0);
-        widths.push(width);
     }
-    // The same width as the full pipeline reports with the same decomposer.
-    let stats = scratch("decompose-only.full.stats.json");
-    let o = run(&[
-        input,
-        "--decomposer",
-        "arboretum",
-        "--stats",
-        stats.to_str().unwrap(),
-        "-q",
-    ]);
-    assert!(o.status.success());
-    assert_eq!(
-        read_json(&stats)["decomposition"]["width"].as_u64(),
-        Some(widths[1])
-    );
 }

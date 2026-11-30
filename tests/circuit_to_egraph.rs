@@ -1,4 +1,4 @@
-//! Randomized and fixture checks of the circuit-to-e-graph converter.
+//! Randomized and gym instance checks of the circuit-to-e-graph converter.
 //!
 //! - Random e-graphs, simplified with all rules, no rules and each rule alone, in both modes:
 //!   the converted e-graph has the same optimum as the original (brute force on both), its
@@ -7,17 +7,19 @@
 //! - Random general circuits (not from e-graphs): the optimum of the converted e-graph equals
 //!   justOPT (or justOPT° with cycles allowed) of the circuit, and the variables an optimal
 //!   extraction carries justify the root.
-//! - The fixtures: our DP finds the same optimum on the converted e-graph as on the original.
+//! - Small gym instances and generated e-graphs: our DP finds the same optimum on the converted
+//!   e-graph as on the original.
 //!
 //! Larger sweeps are `#[ignore]`d.
 
-use std::path::PathBuf;
+mod common;
 
+use common::small_egraphs;
 use egraph_tw_extraction::brute_force::{
     greatest_supported, solve_circuit_allow_cycles, solve_circuit_justification, solve_egraph,
     solve_egraph_allow_cycles,
 };
-use egraph_tw_extraction::circuit_to_egraph::{Converted, circuit_to_egraph};
+use egraph_tw_extraction::export::{Converted, circuit_to_egraph};
 use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
 use egraph_tw_extraction::greedy::greedy_dag;
 use egraph_tw_extraction::simplify::simplify;
@@ -340,34 +342,8 @@ fn general_circuits_large_sweep() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fixtures
+// Small e-graphs
 // ---------------------------------------------------------------------------------------------
-
-/// Fixture name and its optimal DAG cost (as in `tests/fixtures.rs`).
-const FIXTURES: &[(&str, f64)] = &[
-    ("egg_integ_one", 1.0),
-    ("egg_integ_sin", 2.0),
-    ("egg_lambda_if_simple", 1.0),
-    ("egg_lambda_under", 3.0),
-    ("egg_math_diff_same", 1.0),
-    ("egg_math_simplify_const", 1.0),
-    ("fuzz_7", 48.057617642731756),
-    ("fuzz_10", 112.73662859393256),
-    ("fuzz_11", 24.171544730088257),
-    ("fuzz_12", 115.532456438086),
-];
-
-fn load_fixture(name: &str) -> EGraph {
-    let path: PathBuf = [
-        env!("CARGO_MANIFEST_DIR"),
-        "tests",
-        "fixtures",
-        &format!("{name}.json"),
-    ]
-    .iter()
-    .collect();
-    EGraph::from_path(&path).unwrap_or_else(|e| panic!("loading {name}: {e}"))
-}
 
 /// The circuit of `eg`, simplified with `options` and converted into an e-graph.
 fn simplify_to_egraph(eg: &EGraph, options: &SimplifyOptions) -> Converted {
@@ -377,9 +353,10 @@ fn simplify_to_egraph(eg: &EGraph, options: &SimplifyOptions) -> Converted {
 }
 
 #[test]
-fn fixtures_dp_optimum_is_preserved() {
-    for &(name, optimum) in FIXTURES {
-        let eg = load_fixture(name);
+fn dp_optimum_is_preserved() {
+    for (name, eg) in small_egraphs() {
+        let name = name.as_str();
+        let optimum = solve_egraph(&eg).unwrap().expect("an extraction").cost;
         for rules in ["all", "none"] {
             let options = SimplifyOptions::from_rule_list(rules).unwrap();
             let converted = simplify_to_egraph(&eg, &options);

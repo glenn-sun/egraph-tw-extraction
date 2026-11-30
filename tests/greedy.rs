@@ -1,17 +1,19 @@
 //! Greedy DAG extraction: agreement with a straightforward implementation, long chains and
 //! deadlines.
 
+mod common;
+
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::{load_gym, small_egraphs, with_costs};
 use egraph_tw_extraction::extract::extraction_from_nodes;
 use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
 use egraph_tw_extraction::greedy::{Limit, greedy_dag, greedy_dag_until};
 use egraph_tw_extraction::{
-    Decomposer, DecomposerChoice, EGraph, EGraphBuilder, Extraction, GreedyInput, GreedyStatus,
-    NodeIdx, SimplifyOptions, SolveOptions, Status, TreeDecomposition, UndirectedGraph, solve,
+    Decomposer, DecomposerChoice, EGraph, EGraphBuilder, Extraction, GreedyStatus, NodeIdx,
+    SimplifyOptions, SolveOptions, Status, TreeDecomposition, UndirectedGraph, solve,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -89,25 +91,6 @@ fn reference_greedy(egraph: &EGraph) -> Option<Extraction> {
     extraction_from_nodes(egraph, &selected)
 }
 
-/// A copy of `eg` with every cost replaced by `cost(node index, old cost)`.
-fn with_costs(eg: &EGraph, mut cost: impl FnMut(usize, f64) -> f64) -> EGraph {
-    let mut b = EGraphBuilder::new();
-    for n in eg.node_indices() {
-        let node = eg.node(n);
-        b.add_node(
-            eg.node_id(n),
-            node.op(),
-            eg.class_id(node.class()),
-            cost(n.index(), node.cost()),
-            node.child_nodes().iter().map(|&m| eg.node_id(m)),
-        );
-    }
-    for &r in eg.roots() {
-        b.add_root(eg.class_id(r));
-    }
-    b.build().unwrap()
-}
-
 /// The chain of extraction-gym's `constructed` instance: e-class `i` holds a leaf of cost
 /// `100 i` and, for `i > 0`, an e-node of cost 10 over e-class `i - 1`. The e-classes are
 /// added in a shuffled order. Greedy improves e-class `i` up to `i` times.
@@ -179,18 +162,10 @@ fn assert_same(eg: &EGraph, ctx: &str) {
 }
 
 #[test]
-fn matches_reference_on_fixtures() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut compared = 0;
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|e| e == "json") {
-            let eg = EGraph::from_path(&path).unwrap();
-            assert_same(&eg, &path.display().to_string());
-            compared += 1;
-        }
+fn matches_reference_on_small_egraphs() {
+    for (name, eg) in small_egraphs() {
+        assert_same(&eg, &name);
     }
-    assert!(compared >= 10);
 }
 
 #[test]
@@ -260,7 +235,7 @@ fn deadline_stops_greedy() {
         start.elapsed()
     );
     // Expensive unions: the overshoot stays small.
-    let eg = ladder(4000, 1);
+    let eg = ladder(20_000, 1);
     for millis in [20, 100] {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(millis);
@@ -275,13 +250,6 @@ fn deadline_stops_greedy() {
     // A small e-graph finishes before the first check, even after its deadline.
     let eg = chain(10, 1, |i| 100.0 * i as f64);
     assert!(greedy_dag_until(&eg, Some(start), None).unwrap().is_some());
-}
-
-fn load_fixture(name: &str) -> EGraph {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(format!("{name}.json"));
-    EGraph::from_path(path).unwrap()
 }
 
 /// A decomposer that puts every vertex into one bag.
@@ -302,26 +270,13 @@ impl Decomposer for SingleBag {
 
 #[test]
 fn greedy_runs_only_when_needed() {
-    let eg = load_fixture("fuzz_12");
+    let eg = load_gym("egg/diff_power_simple");
     // By default the decomposition is narrow enough to run unpruned: greedy does not run.
     let sol = solve(&eg, &SolveOptions::default()).unwrap();
     assert_eq!(sol.status, Status::Optimal);
     assert_eq!(sol.stats.greedy, GreedyStatus::NotRun);
     assert!(sol.greedy.is_none() && sol.stats.pruning_bound.is_none());
-    // Pruning every attempt: greedy runs first on the input e-graph and gives the bound.
-    let sol = solve(
-        &eg,
-        &SolveOptions {
-            greedy_on: GreedyInput::Original,
-            prune_min_width: None,
-            ..SolveOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(sol.status, Status::Optimal);
-    assert_eq!(sol.stats.greedy, GreedyStatus::Found);
-    assert!(sol.greedy.is_some() && sol.stats.pruning_bound.is_some());
-    // On the converted e-graph it gives the bound too, but is not mapped back.
+    // Pruning every attempt: greedy runs first and gives the bound, but is not mapped back.
     let sol = solve(
         &eg,
         &SolveOptions {
@@ -360,14 +315,13 @@ fn greedy_runs_only_when_needed() {
 #[test]
 fn slow_greedy_leaves_the_dp_unpruned() {
     // Greedy is slow on this chain (non-integer costs); the DP is not (width 1). Greedy runs
-    // on the input e-graph before every (pruned) attempt; by default it would not run at all.
+    // before every (pruned) attempt; by default it would not run at all.
     let eg = chain(4000, 1, |i| 100.0 * i as f64 + 0.5);
     let start = Instant::now();
     let sol = solve(
         &eg,
         &SolveOptions {
             timeout: Some(Duration::from_secs(2)),
-            greedy_on: GreedyInput::Original,
             prune_min_width: None,
             ..SolveOptions::default()
         },

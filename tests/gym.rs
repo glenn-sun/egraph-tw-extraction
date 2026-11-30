@@ -1,36 +1,11 @@
-//! End-to-end checks on small e-graphs from extraction-gym.
+//! End-to-end checks on small e-graphs, mostly from extraction-gym.
 
-use std::path::PathBuf;
+mod common;
 
+use common::{GYM, fractional_egraphs, load_gym, small_egraphs};
 use egraph_tw_extraction::brute_force::solve_egraph;
 use egraph_tw_extraction::greedy::greedy_dag;
 use egraph_tw_extraction::{Conversion, EGraph, Extraction, Sccs, SolveOptions, Status, solve};
-
-/// Fixture name and its optimal DAG cost (cross-checked against an independent solver).
-const FIXTURES: &[(&str, f64)] = &[
-    ("egg_integ_one", 1.0),
-    ("egg_integ_sin", 2.0),
-    ("egg_lambda_if_simple", 1.0),
-    ("egg_lambda_under", 3.0),
-    ("egg_math_diff_same", 1.0),
-    ("egg_math_simplify_const", 1.0),
-    ("fuzz_7", 48.057617642731756),
-    ("fuzz_10", 112.73662859393256),
-    ("fuzz_11", 24.171544730088257),
-    ("fuzz_12", 115.532456438086),
-];
-
-fn load(name: &str) -> EGraph {
-    let path: PathBuf = [
-        env!("CARGO_MANIFEST_DIR"),
-        "tests",
-        "fixtures",
-        &format!("{name}.json"),
-    ]
-    .iter()
-    .collect();
-    EGraph::from_path(&path).unwrap_or_else(|e| panic!("loading {name}: {e}"))
-}
 
 fn assert_close(a: f64, b: f64, what: &str) {
     assert!(
@@ -40,15 +15,26 @@ fn assert_close(a: f64, b: f64, what: &str) {
 }
 
 #[test]
-fn fixtures_load_convert_and_extract() {
-    for &(name, optimum) in FIXTURES {
-        let eg = load(name);
+fn gym_instances_load_convert_and_extract() {
+    let gym = GYM
+        .iter()
+        .map(|&(name, optimum)| (name.to_owned(), load_gym(name), Some(optimum)));
+    let fractional = fractional_egraphs()
+        .into_iter()
+        .map(|(name, eg)| (name, eg, None));
+    for (name, eg, known) in gym.chain(fractional) {
+        let name = name.as_str();
         let conv = Conversion::new(&eg);
         conv.circuit.validate().unwrap();
         let stats = conv.circuit.stats();
         assert_eq!(stats.or_gates, eg.num_classes(), "{name}");
         assert_eq!(stats.variables, eg.num_nodes(), "{name}");
         let _ = Sccs::new(&conv.circuit).stats();
+
+        let sol = solve_egraph(&eg)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .unwrap_or_else(|| panic!("{name}: brute force found nothing"));
+        let optimum = known.unwrap_or(sol.cost);
 
         let greedy = greedy_dag(&eg).unwrap_or_else(|| panic!("{name}: greedy found nothing"));
         greedy.check(&eg).unwrap();
@@ -62,9 +48,6 @@ fn fixtures_load_convert_and_extract() {
         let json = greedy.to_json_string(&eg);
         assert_eq!(Extraction::from_json_str(&eg, &json).unwrap(), greedy);
 
-        let sol = solve_egraph(&eg)
-            .unwrap_or_else(|e| panic!("{name}: {e}"))
-            .unwrap_or_else(|| panic!("{name}: brute force found nothing"));
         sol.extraction.check(&eg).unwrap();
         assert_close(sol.cost, optimum, name);
         assert_close(sol.extraction.dag_cost(&eg), optimum, name);
@@ -82,8 +65,7 @@ fn fixtures_load_convert_and_extract() {
 
 #[test]
 fn egraph_json_round_trip() {
-    for &(name, _) in FIXTURES {
-        let eg = load(name);
+    for (_, eg) in small_egraphs() {
         let again = EGraph::from_json_str(&eg.to_json_string()).unwrap();
         assert_eq!(again.num_nodes(), eg.num_nodes());
         assert_eq!(again.num_classes(), eg.num_classes());

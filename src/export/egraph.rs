@@ -1,7 +1,12 @@
 //! Conversion of a circuit into an e-graph, with a map back to the original e-graph.
 
-use serde::Serialize;
+use std::io::{BufWriter, Read, Write};
 
+use indexmap::IndexMap;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{ExportOptions, checked, invalid};
 use crate::circuit::{Circuit, Gate, VertexId};
 use crate::egraph::{EGraph, EGraphBuilder, Extraction, NodeIdx};
 use crate::error::Result;
@@ -263,6 +268,95 @@ impl Converted {
             extraction_from_nodes(original, &nodes)
         }
     }
+}
+
+/// The written e-graph: egraph-serialize JSON with `selects` added to every e-node.
+#[derive(Serialize)]
+struct WrittenEGraph<'a> {
+    nodes: IndexMap<&'a str, WrittenNode<'a>>,
+    root_eclasses: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct WrittenNode<'a> {
+    op: &'a str,
+    children: Vec<&'a str>,
+    eclass: &'a str,
+    cost: f64,
+    /// Original e-node ids.
+    selects: Vec<&'a str>,
+}
+
+/// Writes the problem of `circuit` as an e-graph in JSON, with the original e-nodes it selects.
+pub fn write_egraph<W: Write>(
+    circuit: &Circuit,
+    original: &EGraph,
+    out: W,
+) -> Result<ConvertedStats> {
+    let converted = circuit_to_egraph(circuit)?;
+    let eg = &converted.egraph;
+    let nodes = eg.node_indices().map(|n| {
+        let node = eg.node(n);
+        let written = WrittenNode {
+            op: node.op(),
+            children: node.child_nodes().iter().map(|&c| eg.node_id(c)).collect(),
+            eclass: eg.class_id(node.class()),
+            cost: node.cost(),
+            selects: converted.selects[n.index()]
+                .iter()
+                .map(|&m| original.node_id(m))
+                .collect(),
+        };
+        (eg.node_id(n), written)
+    });
+    let written = WrittenEGraph {
+        nodes: nodes.collect(),
+        root_eclasses: eg.roots().iter().map(|&r| eg.class_id(r)).collect(),
+    };
+    let mut out = BufWriter::new(out);
+    serde_json::to_writer_pretty(&mut out, &written)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(converted.stats)
+}
+
+/// Reads an extraction of [`write_egraph`]'s e-graph (JSON) and maps it back.
+// Either an object with the choices in a field `choices`, or the choices themselves.
+pub fn read_egraph(
+    original: &EGraph,
+    circuit: &Circuit,
+    options: &ExportOptions,
+    input: impl Read,
+) -> Result<Extraction> {
+    let allow_cycles = options.allow_cycles;
+    let value: Value = serde_json::from_reader(std::io::BufReader::new(input))?;
+    let choices = match value.get("choices") {
+        Some(choices) if !choices.is_string() => choices,
+        _ => &value,
+    };
+    let choices = choices
+        .as_object()
+        .ok_or_else(|| invalid("the choices are not an object {e-class id: e-node id}"))?;
+    let mut pairs = Vec::with_capacity(choices.len());
+    for (class, node) in choices {
+        let node = node
+            .as_str()
+            .ok_or_else(|| invalid(format!("the choice of e-class {class:?} is not an id")))?;
+        pairs.push((class.as_str(), node));
+    }
+    let converted = circuit_to_egraph(circuit)?;
+    let extraction = Extraction::from_ids(&converted.egraph, pairs)?;
+    if allow_cycles {
+        extraction.check_allow_cycles(&converted.egraph)?;
+    } else {
+        extraction.check(&converted.egraph)?;
+    }
+    checked(
+        original,
+        converted.map_back(original, &extraction, allow_cycles),
+        extraction.dag_cost(&converted.egraph),
+        allow_cycles,
+    )
 }
 
 #[cfg(test)]

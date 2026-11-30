@@ -9,20 +9,19 @@
 //!   its check and its DAG cost equals the DP's optimum (the pipeline checks both and fails
 //!   with an internal error otherwise). Allowing cycles never costs more, and costs the same on
 //!   acyclic e-graphs.
-//!   Every configuration also runs with the order state (`--reach order`).
 //! - On random general circuits, raw and simplified: [`dp::solve`] gives the minimum cost of
 //!   a relaxed evaluation, computed by enumerating all sets of vertices, for many random nice
-//!   tree decomposition shapes, in every acyclicity mode.
-//! - The order state's tables against the reach state's, bag by bag, and the two modes against each
-//!   other on the fixtures.
-//! - Determinism, limits (deadline, memory cap, width) and the fixtures.
+//!   tree decomposition shapes, with and without cycles allowed.
+//! - Determinism, limits (deadline, memory cap, width) and small gym instances.
 //!
 //! The default sweeps run a few thousand cases; larger sweeps are `#[ignore]`d.
 
-use std::path::Path;
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{load_gym, small_egraphs};
 use egraph_tw_extraction::brute_force::{solve_egraph, solve_egraph_allow_cycles};
 use egraph_tw_extraction::decompose::{
     Decomposer, EliminationHeuristic, TreeDecomposition, UndirectedGraph,
@@ -32,9 +31,8 @@ use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
 use egraph_tw_extraction::greedy::greedy_dag;
 use egraph_tw_extraction::simplify::simplify;
 use egraph_tw_extraction::{
-    Circuit, DecomposerChoice, EGraph, Error, Gate, GoatdPolicy, GreedyInput,
-    NiceTreeDecomposition, NodeIdx, Provenance, Reachability, Rule, Sccs, SimplifyOptions,
-    Solution, SolveOptions, Status, VertexId, solve,
+    Circuit, DecomposerChoice, EGraph, Error, Gate, GoatdPolicy, NiceTreeDecomposition, NodeIdx,
+    Provenance, Rule, Sccs, SimplifyOptions, Solution, SolveOptions, Status, VertexId, solve,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -267,16 +265,9 @@ fn has_cycle(eg: &EGraph) -> bool {
     seen < n
 }
 
-/// The DP's memory limit for the order state on random decompositions in [`egraph_sweep`]
-/// (checked against the DP's own estimate, since the tests do not count the heap).
-const ORDER_SWEEP_MEMORY: usize = 64 << 20;
-
 fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
     let start = std::time::Instant::now();
     let mut solved = 0;
-    // Acyclic runs with the order state checked against brute force (with cycles allowed, it
-    // has no effect), and those skipped at the memory limit.
-    let (mut order_runs, mut order_skipped) = (0, 0);
     let num_egraphs = seeds.end - seeds.start;
     for seed in seeds {
         let config = GeneratorConfig::random(seed, max_classes);
@@ -290,55 +281,23 @@ fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
             let expected = if allow_cycles { cyclic_opt } else { opt };
             let mut costs = Vec::new();
             for (name, simplify) in simplifications(allow_cycles) {
-                // Random decompositions for every configuration, with and without pruning,
-                // with reachability between all true bag vertices, and with the order state.
-                // Pruning applies to every attempt (no minimum width), with greedy on the
-                // input e-graph (k = 0, 2) or on the converted one (k = 3).
-                for (k, prune, reachability) in [
-                    (0, true, Reachability::Scc),
-                    (1, false, Reachability::Scc),
-                    (2, true, Reachability::All),
-                    (3, true, Reachability::Order),
-                    (4, false, Reachability::Order),
-                ] {
-                    let order = reachability == Reachability::Order;
-                    // With cycles allowed the order state has no effect (there are no rows).
-                    if allow_cycles && order {
-                        continue;
-                    }
+                // Random decompositions for every configuration, with and without pruning.
+                // Pruning applies to every attempt (no minimum width).
+                for (k, prune) in [(0, true), (1, false), (2, true)] {
                     let options = SolveOptions {
                         simplify: simplify.clone(),
                         decomposer: random_choice(seed * 31 + k),
                         allow_cycles,
-                        reachability,
                         prune,
-                        greedy_on: if k == 3 {
-                            GreedyInput::Converted
-                        } else {
-                            GreedyInput::Original
-                        },
                         prune_min_width: None,
-                        // Order tables can be far larger than reach tables on the wide random
-                        // decompositions: cap them.
-                        memory_limit: if order {
-                            Some(ORDER_SWEEP_MEMORY)
-                        } else {
-                            SolveOptions::default().memory_limit
-                        },
                         ..SolveOptions::default()
                     };
                     let c = format!(
-                        "{name}, random td {k}, prune {prune}, reach {reachability:?}, \
-                         cycles {allow_cycles}, {ctx}"
+                        "{name}, random td {k}, prune {prune}, cycles {allow_cycles}, {ctx}"
                     );
                     let sol = run(&eg, &options, &c);
-                    if order && sol.status == Status::OutOfMemory {
-                        order_skipped += 1;
-                        continue;
-                    }
                     check_solution(&eg, &sol, expected, allow_cycles, &c);
                     costs.push(sol.dag_cost);
-                    order_runs += usize::from(order);
                 }
             }
             // The real backends, with and without simplification. goatd's smallest budget
@@ -375,20 +334,6 @@ fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
                     check_solution(&eg, &sol, expected, allow_cycles, &c);
                 }
             }
-            // The order state with the default policy's decompositions.
-            if !allow_cycles {
-                for simplify in [SimplifyOptions::none(), SimplifyOptions::all()] {
-                    let options = SolveOptions {
-                        simplify,
-                        reachability: Reachability::Order,
-                        ..SolveOptions::default()
-                    };
-                    let c = format!("default, reach order, {ctx}");
-                    let sol = run(&eg, &options, &c);
-                    check_solution(&eg, &sol, expected, false, &c);
-                    order_runs += 1;
-                }
-            }
             assert!(costs.iter().all(|&c| c == expected), "{ctx}");
         }
         // Allowing cycles never costs more, and costs the same without cycles.
@@ -403,14 +348,8 @@ fn egraph_sweep(seeds: std::ops::Range<u64>, max_classes: usize) {
     assert!(solved > 0);
     println!(
         "e-graph sweep (up to {max_classes} classes): {num_egraphs} e-graphs, {solved} with an \
-         acyclic extraction, {order_runs} acyclic runs with --reach order checked, \
-         {order_skipped} skipped at the memory limit, {:.1} s",
+         acyclic extraction, {:.1} s",
         start.elapsed().as_secs_f64()
-    );
-    // The skipped runs are rare: almost all random decompositions are narrow enough.
-    assert!(
-        order_skipped * 50 <= order_runs,
-        "{order_skipped} order runs skipped"
     );
 }
 
@@ -554,8 +493,8 @@ fn check_dp_outcome(
 
 fn circuit_sweep(seeds: std::ops::Range<u64>) {
     let mut feasible = 0;
-    // Circuits (raw or simplified, acyclic) and acyclic runs with the order state.
-    let (mut acyclic_circuits, mut order_runs) = (0, 0);
+    // Circuits (raw or simplified, acyclic).
+    let mut acyclic_circuits = 0;
     let num_seeds = seeds.end - seeds.start;
     for seed in seeds {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -575,23 +514,13 @@ fn circuit_sweep(seeds: std::ops::Range<u64>) {
                 feasible += usize::from(opt.is_some());
                 acyclic_circuits += usize::from(!allow_cycles);
                 for k in 0..10 {
-                    let reachability = match k {
-                        0..4 => Reachability::Scc,
-                        4..6 => Reachability::All,
-                        _ => Reachability::Order,
-                    };
-                    order_runs += usize::from(!allow_cycles && reachability == Reachability::Order);
                     let options = DpOptions {
                         allow_cycles,
                         // Pruning with the optimum itself as the bound must not lose it.
                         bound: opt.filter(|_| k % 2 == 1),
-                        reachability,
                         ..DpOptions::default()
                     };
-                    let ctx = format!(
-                        "seed {seed}, {name}, td {k}, {:?}, cycles {allow_cycles}\n{c:?}",
-                        options.reachability
-                    );
+                    let ctx = format!("seed {seed}, {name}, td {k}, cycles {allow_cycles}\n{c:?}");
                     let outcome = dp_on_circuit(&c, seed * 7 + k, &options)
                         .unwrap_or_else(|e| panic!("{e}\n{ctx}"));
                     check_dp_outcome(&c, outcome, opt, allow_cycles, &ctx);
@@ -602,7 +531,7 @@ fn circuit_sweep(seeds: std::ops::Range<u64>) {
     assert!(feasible > 0);
     println!(
         "circuit sweep: {num_seeds} random circuits, {acyclic_circuits} acyclic raw or \
-         simplified instances, {order_runs} acyclic runs with --reach order"
+         simplified instances"
     );
 }
 
@@ -653,218 +582,8 @@ fn self_loops_and_two_cycles() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The order state against the reach state, bag by bag
+// Small e-graphs, determinism and limits
 // ---------------------------------------------------------------------------------------------
-
-/// All permutations of `items`.
-fn permutations(items: &[u32]) -> Vec<Vec<u32>> {
-    if items.is_empty() {
-        return vec![Vec::new()];
-    }
-    let mut out = Vec::new();
-    for (i, &first) in items.iter().enumerate() {
-        let mut rest = items.to_vec();
-        rest.remove(i);
-        for mut p in permutations(&rest) {
-            p.insert(0, first);
-            out.push(p);
-        }
-    }
-    out
-}
-
-/// The order rows of the chains `chains` (colours, first to last; one chain per SCC), over
-/// `owners`, the union of the chains.
-fn order_rows(chains: &[Vec<u32>], owners: u64) -> Vec<u64> {
-    let mut row_of = [0u64; 64];
-    for chain in chains {
-        for (i, &c) in chain.iter().enumerate() {
-            row_of[c as usize] = chain[i + 1..].iter().map(|&x| 1u64 << x).sum();
-        }
-    }
-    bits(owners).map(|c| row_of[c as usize]).collect()
-}
-
-fn bits(mut mask: u64) -> impl Iterator<Item = u32> {
-    std::iter::from_fn(move || {
-        (mask != 0).then(|| {
-            let c = mask.trailing_zeros();
-            mask &= mask - 1;
-            c
-        })
-    })
-}
-
-/// The minimum cost of the reach entries `(A, K, R)` with `R ⊆ π` (rowwise), among `reach`,
-/// the reach entries of one `(A, K)`.
-fn min_below(reach: &[&dp::TableEntry], pi: &[u64]) -> Option<f64> {
-    reach
-        .iter()
-        .filter(|e| e.rows.iter().zip(pi).all(|(r, p)| r & !p == 0))
-        .map(|e| e.cost)
-        .min_by(f64::total_cmp)
-}
-
-/// Checks at every bag that the order table's entry for `(A, K, π)` costs exactly the minimum
-/// over the reach table's entries `(A, K, R)` with `R ⊆ π`, and is absent iff there are none.
-/// Also checks that every order key encodes one linear order per SCC, that the root outcomes
-/// agree, and `DpStats::bag_states`. Returns the number of order entries checked.
-fn check_order_tables(c: &Circuit, td_seed: u64, bound: Option<f64>, ctx: &str) -> usize {
-    use std::collections::HashMap;
-    let graph = UndirectedGraph::from_circuit(c).unwrap();
-    let td = random_decomposition(&graph, &mut ChaCha8Rng::seed_from_u64(td_seed));
-    let nice = NiceTreeDecomposition::new(&graph, &td, c.root().0).unwrap();
-    let colouring = nice.bit_colouring().unwrap();
-    let sccs = Sccs::new(c);
-    let solve_with = |reachability| {
-        let options = DpOptions {
-            reachability,
-            bound,
-            ..DpOptions::default()
-        };
-        dp::solve_recording_tables(c, &sccs, &nice, &colouring, &options).unwrap()
-    };
-    let (reach_result, reach_tables) = solve_with(Reachability::Scc);
-    let (order_result, order_tables) = solve_with(Reachability::Order);
-    match (&reach_result.outcome, &order_result.outcome) {
-        (DpOutcome::NoSolution, DpOutcome::NoSolution) => {}
-        (DpOutcome::Optimal { cost: a, .. }, DpOutcome::Optimal { cost: b, .. }) => {
-            assert_eq!(a, b, "{ctx}");
-        }
-        (a, b) => panic!("reach {a:?}, order {b:?}\n{ctx}"),
-    }
-    assert_eq!(reach_tables.len(), nice.num_bags(), "{ctx}");
-    assert_eq!(order_tables.len(), nice.num_bags(), "{ctx}");
-    for (result, tables) in [
-        (&reach_result, &reach_tables),
-        (&order_result, &order_tables),
-    ] {
-        let sizes: Vec<usize> = tables.iter().map(Vec::len).collect();
-        assert_eq!(result.stats.bag_states, sizes, "{ctx}");
-    }
-    let mut checked = 0;
-    for (i, (reach, order)) in reach_tables.iter().zip(&order_tables).enumerate() {
-        let ctx = format!("bag {i}, {ctx}");
-        // The SCC of each cyclic colour of the bag.
-        let mut scc_of: HashMap<u32, u32> = HashMap::new();
-        for &v in nice.bag(i) {
-            let s = sccs.component(VertexId(v));
-            if sccs.is_nontrivial(s) {
-                scc_of.insert(colouring.colour(v), s.0);
-            }
-        }
-        let cyclic: u64 = scc_of.keys().map(|&c| 1u64 << c).sum();
-        // The chains' vertex sets of an eval, one per SCC.
-        let groups = |eval: u64| -> Vec<Vec<u32>> {
-            let mut by_scc: HashMap<u32, Vec<u32>> = HashMap::new();
-            for c in bits(eval & cyclic) {
-                by_scc.entry(scc_of[&c]).or_default().push(c);
-            }
-            let mut g: Vec<Vec<u32>> = by_scc.into_values().collect();
-            g.sort();
-            g
-        };
-        let mut reach_by_key: HashMap<(u64, u64), Vec<&dp::TableEntry>> = HashMap::new();
-        for e in reach {
-            reach_by_key.entry((e.eval, e.known)).or_default().push(e);
-        }
-        let mut order_by_key: HashMap<(u64, u64, Vec<u64>), f64> = HashMap::new();
-        for e in order {
-            order_by_key.insert((e.eval, e.known, e.rows.clone()), e.cost);
-        }
-        // Every order key is a linear order per SCC, and its cost is the minimum below it.
-        for e in order {
-            let owners = e.eval & cyclic;
-            assert_eq!(e.rows.len(), owners.count_ones() as usize, "{ctx}");
-            let mut chains = Vec::new();
-            for group in groups(e.eval) {
-                let mut chain = group.clone();
-                // Sort by position: more successors first.
-                let row = |c: u32| e.rows[(owners & ((1u64 << c) - 1)).count_ones() as usize];
-                chain.sort_by_key(|&c| std::cmp::Reverse(row(c).count_ones()));
-                chains.push(chain);
-            }
-            assert_eq!(
-                order_rows(&chains, owners),
-                e.rows,
-                "not a linear order per SCC: {e:?}\n{ctx}"
-            );
-            let below = reach_by_key
-                .get(&(e.eval, e.known))
-                .and_then(|r| min_below(r, &e.rows));
-            assert_eq!(below, Some(e.cost), "{e:?}\n{ctx}");
-            checked += 1;
-        }
-        // Every linear extension of a reach key is an order key.
-        for (&(eval, known), entries) in &reach_by_key {
-            let owners = eval & cyclic;
-            let mut chains_list: Vec<Vec<Vec<u32>>> = vec![Vec::new()];
-            for group in groups(eval) {
-                chains_list = chains_list
-                    .into_iter()
-                    .flat_map(|prefix| {
-                        permutations(&group).into_iter().map(move |p| {
-                            let mut next = prefix.clone();
-                            next.push(p);
-                            next
-                        })
-                    })
-                    .collect();
-            }
-            for chains in chains_list {
-                let pi = order_rows(&chains, owners);
-                let expected = min_below(entries, &pi);
-                let actual = order_by_key.get(&(eval, known, pi.clone())).copied();
-                assert_eq!(
-                    actual, expected,
-                    "eval {eval:#b}, known {known:#b}, {pi:?}\n{ctx}"
-                );
-            }
-        }
-    }
-    checked
-}
-
-#[test]
-fn order_tables_match_reach_tables() {
-    let (mut instances, mut entries) = (0, 0);
-    for seed in 0..400 {
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let raw = random_circuit(&mut rng);
-        let mut circuits = vec![("raw", raw.clone())];
-        let mut s = raw.clone();
-        if simplify(&mut s, &SimplifyOptions::all()).is_ok() {
-            circuits.push(("simplified", s));
-        }
-        for (name, mut c) in circuits {
-            c.compact();
-            let opt = relaxed_optimum(&c, false);
-            for k in 0..3 {
-                // No pruning, and (the identity holds with pruning too) the optimum as bound.
-                let bound = opt.filter(|_| k == 2);
-                let ctx = format!("seed {seed}, {name}, td {k}, bound {bound:?}\n{c:?}");
-                entries += check_order_tables(&c, seed * 5 + k, bound, &ctx);
-                instances += 1;
-            }
-        }
-    }
-    println!("order tables: {instances} circuit decompositions, {entries} order entries checked");
-}
-
-// ---------------------------------------------------------------------------------------------
-// Fixtures, determinism and limits
-// ---------------------------------------------------------------------------------------------
-
-fn fixture_paths() -> Vec<std::path::PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut paths: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .collect();
-    paths.sort();
-    paths
-}
 
 /// The statistics as JSON with every timing removed.
 fn stats_without_times(sol: &Solution) -> serde_json::Value {
@@ -885,10 +604,8 @@ fn stats_without_times(sol: &Solution) -> serde_json::Value {
 }
 
 #[test]
-fn fixtures_are_solved_consistently() {
-    for path in fixture_paths() {
-        let eg = EGraph::from_path(&path).unwrap();
-        let ctx = path.display().to_string();
+fn small_egraphs_are_solved_consistently() {
+    for (ctx, eg) in small_egraphs() {
         let greedy_cost = greedy_dag(&eg).unwrap().dag_cost(&eg);
         let mut costs = Vec::new();
         for (simplify, decomposer) in [
@@ -908,17 +625,21 @@ fn fixtures_are_solved_consistently() {
             ),
             (SimplifyOptions::all(), random_choice(1)),
         ] {
-            let options = SolveOptions {
-                simplify,
-                decomposer,
-                ..SolveOptions::default()
-            };
-            let sol = run(&eg, &options, &ctx);
-            assert_eq!(sol.status, Status::Optimal, "{ctx}");
-            let ex = sol.extraction.as_ref().unwrap();
-            ex.check(&eg).unwrap();
-            assert!(sol.dag_cost.unwrap() <= greedy_cost + 1e-9);
-            costs.push(sol.dag_cost.unwrap());
+            // The default, and pruning every attempt.
+            for prune_min_width in [SolveOptions::default().prune_min_width, None] {
+                let options = SolveOptions {
+                    simplify: simplify.clone(),
+                    decomposer: decomposer.clone(),
+                    prune_min_width,
+                    ..SolveOptions::default()
+                };
+                let sol = run(&eg, &options, &ctx);
+                assert_eq!(sol.status, Status::Optimal, "{ctx}");
+                let ex = sol.extraction.as_ref().unwrap();
+                ex.check(&eg).unwrap();
+                assert!(sol.dag_cost.unwrap() <= greedy_cost + 1e-9);
+                costs.push(sol.dag_cost.unwrap());
+            }
         }
         let first = costs[0];
         assert!(
@@ -945,67 +666,15 @@ fn fixtures_are_solved_consistently() {
 }
 
 #[test]
-fn order_matches_scc_on_fixtures() {
-    let mut compared = 0;
-    for path in fixture_paths() {
-        let eg = EGraph::from_path(&path).unwrap();
-        for (k, (simplify, decomposer, prune)) in [
-            (SimplifyOptions::all(), DecomposerChoice::default(), true),
-            (SimplifyOptions::all(), DecomposerChoice::default(), false),
-            (SimplifyOptions::none(), DecomposerChoice::default(), true),
-            (SimplifyOptions::all(), DecomposerChoice::Arboretum, true),
-            (SimplifyOptions::all(), random_choice(1), true),
-            (SimplifyOptions::all(), random_choice(2), false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let ctx = format!("{}, configuration {k}", path.display());
-            let solve_with = |reachability| {
-                // Pruning applies to every attempt.
-                let options = SolveOptions {
-                    simplify: simplify.clone(),
-                    decomposer: decomposer.clone(),
-                    prune,
-                    prune_min_width: None,
-                    reachability,
-                    ..SolveOptions::default()
-                };
-                run(&eg, &options, &ctx)
-            };
-            let scc = solve_with(Reachability::Scc);
-            let order = solve_with(Reachability::Order);
-            assert_eq!(order.status, scc.status, "{ctx}");
-            assert_eq!(order.stats.reachability, Reachability::Order, "{ctx}");
-            if scc.status == Status::Optimal {
-                order.extraction.as_ref().unwrap().check(&eg).unwrap();
-                let (a, b) = (scc.dag_cost.unwrap(), order.dag_cost.unwrap());
-                assert!(dp::costs_match(a, b), "{ctx}: scc {a}, order {b}");
-            }
-            compared += 1;
-        }
-    }
-    println!("fixtures: {compared} order/scc comparisons");
-}
-
-#[test]
 fn solving_is_deterministic() {
-    let mut cases: Vec<EGraph> = fixture_paths()
-        .iter()
-        .map(|p| EGraph::from_path(p).unwrap())
-        .collect();
+    let mut cases: Vec<EGraph> = small_egraphs().into_iter().map(|(_, eg)| eg).collect();
     for seed in 0..30 {
         cases.push(random_egraph(&GeneratorConfig::random(seed, 7), seed));
     }
     for eg in &cases {
-        for (allow_cycles, reachability) in [
-            (false, Reachability::Scc),
-            (false, Reachability::Order),
-            (true, Reachability::Scc),
-        ] {
+        for allow_cycles in [false, true] {
             let options = SolveOptions {
                 allow_cycles,
-                reachability,
                 ..SolveOptions::default()
             };
             let a = solve(eg, &options).unwrap();
@@ -1020,7 +689,7 @@ fn solving_is_deterministic() {
 
 #[test]
 fn limits_stop_cleanly() {
-    let eg = EGraph::from_path(&fixture_paths()[0]).unwrap();
+    let eg = load_gym("egg/diff_power_simple");
     // A zero timeout: simplification stops at once and the DP reports the deadline.
     let options = SolveOptions {
         timeout: Some(Duration::ZERO),
@@ -1144,8 +813,7 @@ fn infeasible_egraphs() {
 #[test]
 fn goatd_policy_escalates_when_the_dp_runs_out_of_work() {
     let mut escalated = 0;
-    for path in fixture_paths() {
-        let eg = EGraph::from_path(&path).unwrap();
+    for (ctx, eg) in small_egraphs() {
         let reference = solve(&eg, &SolveOptions::default()).unwrap();
         // An allowance of one candidate per millisecond: goatd runs with 1, 10 and 100 ms
         // until a DP attempt finishes within 10, 100 or (last) unlimited candidates.
@@ -1160,7 +828,6 @@ fn goatd_policy_escalates_when_the_dp_runs_out_of_work() {
             ..SolveOptions::default()
         };
         let sol = solve(&eg, &options).unwrap();
-        let ctx = path.display().to_string();
         assert_eq!(sol.status, Status::Optimal, "{ctx}");
         assert_eq!(sol.dag_cost, reference.dag_cost, "{ctx}");
         let runs = &sol.stats.decomposition.as_ref().unwrap().runs;
@@ -1186,9 +853,7 @@ fn goatd_policy_escalates_when_the_dp_runs_out_of_work() {
 #[test]
 fn fast_path_is_taken_or_handed_to_goatd() {
     let mut accepted = 0;
-    for path in fixture_paths() {
-        let eg = EGraph::from_path(&path).unwrap();
-        let ctx = path.display().to_string();
+    for (ctx, eg) in small_egraphs() {
         let sol = solve(&eg, &SolveOptions::default()).unwrap();
         let without = SolveOptions {
             decomposer: DecomposerChoice::Goatd(GoatdPolicy {

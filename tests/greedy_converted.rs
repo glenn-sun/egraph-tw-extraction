@@ -1,45 +1,37 @@
-//! Greedy on the converted e-graph (`--greedy-on`, [`GreedyInput`]) and pruning only above a
-//! width (`--prune-min-width`, [`SolveOptions::prune_min_width`]).
+//! Greedy on the converted e-graph and pruning only above a width (`--prune-min-width`,
+//! [`SolveOptions::prune_min_width`]).
 //!
 //! - On random e-graphs (cycles, self-loops, several roots, zero costs), in both modes, with
-//!   greedy on either input and several minimum widths (none, 0, 1, 3, 10, 1000), with all rules
-//!   and none: the optimum is brute force's; greedy's cost on the converted e-graph is at
-//!   least the optimum; DP attempts are pruned exactly above the minimum width, and greedy
-//!   does not run before the DP when no attempt needs it; a minimum width above every width
-//!   gives exactly the unpruned DP.
+//!   several minimum widths (none, 0, 1, 3, 10, 1000), with all rules and none: the optimum is
+//!   brute force's; greedy's cost on the converted e-graph is at least the optimum; DP attempts are
+//!   pruned exactly above the minimum width, and greedy does not run before the DP when no attempt
+//!   needs it; a minimum width above every width gives exactly the unpruned DP.
 //! - Forced fallbacks (a zero timeout, a decomposition wider than 63): the fallback is a valid
-//!   extraction of the input e-graph, at least the optimum, and its recorded cost is its DAG
-//!   cost; with the converted input it is the mapped-back extraction.
-//! - The fixtures, the defaults and their statistics, and the command line.
+//!   extraction of the input e-graph, at least the optimum, and costs no more than greedy's
+//!   extraction of the converted e-graph.
+//! - Small gym instances, the defaults and their statistics, and the command line.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{gym_path, load_gym, small_egraphs};
 use egraph_tw_extraction::brute_force::{solve_egraph, solve_egraph_allow_cycles};
 use egraph_tw_extraction::decompose::{
     Decomposer, EliminationHeuristic, TreeDecomposition, UndirectedGraph,
 };
 use egraph_tw_extraction::dp::{DpStats, pruning_bound};
 use egraph_tw_extraction::generate::{GeneratorConfig, random_egraph};
+use egraph_tw_extraction::greedy::greedy_dag;
 use egraph_tw_extraction::{
-    DecomposerChoice, EGraph, GreedyInput, GreedyStatus, SimplifyOptions, Solution, SolveOptions,
-    Status, solve,
+    DecomposerChoice, EGraph, GreedyStatus, SimplifyOptions, Solution, SolveOptions, Status, solve,
 };
 use serde_json::Value;
 
-const INPUTS: [GreedyInput; 2] = [GreedyInput::Original, GreedyInput::Converted];
 const MIN_WIDTHS: [Option<usize>; 6] = [None, Some(0), Some(1), Some(3), Some(10), Some(1000)];
-
-/// The options before greedy on the converted e-graph and the minimum width were the defaults.
-fn old_defaults() -> SolveOptions {
-    SolveOptions {
-        greedy_on: GreedyInput::Original,
-        prune_min_width: None,
-        ..SolveOptions::default()
-    }
-}
 
 fn run(eg: &EGraph, options: &SolveOptions, ctx: &str) -> Solution {
     match solve(eg, options) {
@@ -80,34 +72,21 @@ fn check_optimum(eg: &EGraph, sol: &Solution, opt: Option<f64>, allow_cycles: bo
 /// Greedy's statistics and the per-attempt pruning decisions.
 fn check_greedy(sol: &Solution, options: &SolveOptions, opt: Option<f64>, ctx: &str) {
     let s = &sol.stats;
-    assert_eq!(s.greedy_input, options.greedy_on, "{ctx}");
     assert_eq!(s.prune_min_width, options.prune_min_width, "{ctx}");
     let found = s.greedy == GreedyStatus::Found;
-    match options.greedy_on {
-        GreedyInput::Original => {
-            assert!(
-                s.greedy_converted_cost.is_none() && s.greedy_converted.is_none(),
-                "{ctx}"
-            );
-            assert_eq!(s.times.greedy_convert, 0.0, "{ctx}");
-            assert_eq!(found, s.greedy_cost.is_some(), "{ctx}");
-        }
-        GreedyInput::Converted => {
-            assert_eq!(found, s.greedy_converted_cost.is_some(), "{ctx}");
-            assert_eq!(
-                s.greedy != GreedyStatus::NotRun,
-                s.greedy_converted.is_some(),
-                "{ctx}"
-            );
-            // Only the fallback is mapped back.
-            if sol.status == Status::Optimal {
-                assert!(sol.greedy.is_none() && s.greedy_cost.is_none(), "{ctx}");
-                assert_eq!(s.times.greedy_map_back, 0.0, "{ctx}");
-            }
-        }
+    assert_eq!(found, s.greedy_cost.is_some(), "{ctx}");
+    assert_eq!(
+        s.greedy != GreedyStatus::NotRun,
+        s.greedy_converted.is_some(),
+        "{ctx}"
+    );
+    // Only the fallback is mapped back.
+    if sol.status == Status::Optimal {
+        assert!(sol.greedy.is_none(), "{ctx}");
+        assert_eq!(s.times.greedy_map_back, 0.0, "{ctx}");
     }
-    // Greedy's cost on the e-graph it ran on bounds the optimum.
-    let u = s.greedy_converted_cost.or(s.greedy_cost);
+    // Greedy's cost on the converted e-graph bounds the optimum.
+    let u = s.greedy_cost;
     if let Some(u) = u {
         let opt = opt.expect("greedy found an extraction, so one exists");
         assert!(u >= opt, "greedy cost {u} below the optimum {opt}\n{ctx}");
@@ -140,8 +119,8 @@ fn check_greedy(sol: &Solution, options: &SolveOptions, opt: Option<f64>, ctx: &
     }
 }
 
-/// A run without an optimum: the fallback, if any, is valid, at least the optimum, and its
-/// recorded cost is its DAG cost.
+/// A run without an optimum: the fallback, if any, is valid, at least the optimum, and costs no
+/// more than greedy's recorded cost.
 fn check_fallback(
     eg: &EGraph,
     sol: &Solution,
@@ -152,21 +131,20 @@ fn check_fallback(
     assert!(sol.extraction.is_none(), "{ctx}");
     let Some(g) = sol.greedy.as_ref() else {
         assert!(sol.stats.greedy_cost.is_none(), "{ctx}");
+        assert_ne!(sol.stats.greedy, GreedyStatus::Found, "{ctx}");
         return false;
     };
     check(eg, g, allow_cycles, ctx);
     let cost = g.dag_cost(eg);
-    assert_eq!(sol.stats.greedy_cost, Some(cost), "{ctx}");
     let opt = opt.expect("a fallback exists, so an extraction exists");
     assert!(
         cost >= opt,
         "fallback {cost} below the optimum {opt}\n{ctx}"
     );
-    if let Some(u) = sol.stats.greedy_converted_cost {
-        // Mapping back never costs more (up to the pruning tolerance).
-        assert!(cost <= pruning_bound(u), "{ctx}");
-        assert!(sol.stats.times.greedy_map_back > 0.0, "{ctx}");
-    }
+    // Mapping back never costs more (up to the pruning tolerance).
+    let u = sol.stats.greedy_cost.expect("greedy found an extraction");
+    assert!(cost <= pruning_bound(u), "{ctx}");
+    assert!(sol.stats.times.greedy_map_back > 0.0, "{ctx}");
     true
 }
 
@@ -227,6 +205,7 @@ fn sweep(seeds: std::ops::Range<u64>, max_classes: usize) -> Counts {
         let ctx = format!("seed {seed}\n{}", eg.to_json_string());
         let opt = solve_egraph(&eg).unwrap().map(|s| s.cost);
         let cyclic_opt = solve_egraph_allow_cycles(&eg).unwrap().map(|s| s.cost);
+        let original_cost = greedy_dag(&eg).map(|e| e.dag_cost(&eg));
         n.egraphs += 1;
         // The cheap min-fill decomposition everywhere, the default policy (fast path, then
         // goatd) on every fourth e-graph.
@@ -241,107 +220,95 @@ fn sweep(seeds: std::ops::Range<u64>, max_classes: usize) -> Counts {
                 ("all", SimplifyOptions::all()),
                 ("none", SimplifyOptions::none()),
             ] {
-                let mut original_cost = None;
-                for greedy_on in INPUTS {
-                    for prune_min_width in MIN_WIDTHS {
-                        let options = SolveOptions {
-                            simplify: simplify.clone(),
-                            decomposer: decomposer.clone(),
-                            allow_cycles,
-                            greedy_on,
-                            prune_min_width,
-                            ..SolveOptions::default()
-                        };
-                        let c = format!(
-                            "rules {sname}, greedy on {greedy_on:?}, min width \
-                             {prune_min_width:?}, cycles {allow_cycles}, {ctx}"
+                for prune_min_width in MIN_WIDTHS {
+                    let options = SolveOptions {
+                        simplify: simplify.clone(),
+                        decomposer: decomposer.clone(),
+                        allow_cycles,
+                        prune_min_width,
+                        ..SolveOptions::default()
+                    };
+                    let c = format!(
+                        "rules {sname}, min width {prune_min_width:?}, \
+                         cycles {allow_cycles}, {ctx}"
+                    );
+                    let sol = run(&eg, &options, &c);
+                    n.runs += 1;
+                    check_optimum(&eg, &sol, expected, allow_cycles, &c);
+                    check_greedy(&sol, &options, expected, &c);
+                    let s = &sol.stats;
+                    for a in &s.dp_attempts {
+                        if prune_min_width.is_some() {
+                            if a.pruned {
+                                n.pruned_attempts += 1;
+                            } else {
+                                n.unpruned_attempts += 1;
+                            }
+                        }
+                    }
+                    if prune_min_width.is_some() && s.greedy == GreedyStatus::NotRun {
+                        n.greedy_skipped += 1;
+                    }
+                    if prune_min_width.is_none()
+                        && let Some(u) = s.greedy_cost
+                    {
+                        n.converted_found += 1;
+                        let opt = expected.unwrap();
+                        n.converted_above_optimum += usize::from(u > opt);
+                        n.converted_below_original +=
+                            usize::from(original_cost.is_some_and(|o| u < o));
+                        n.converted_above_original +=
+                            usize::from(original_cost.is_some_and(|o| u > o));
+                    }
+                    // A minimum width above every width is the unpruned DP exactly.
+                    if prune_min_width == Some(1000) {
+                        let unpruned = run(
+                            &eg,
+                            &SolveOptions {
+                                prune: false,
+                                ..options.clone()
+                            },
+                            &c,
                         );
-                        let sol = run(&eg, &options, &c);
-                        n.runs += 1;
-                        check_optimum(&eg, &sol, expected, allow_cycles, &c);
-                        check_greedy(&sol, &options, expected, &c);
-                        let s = &sol.stats;
-                        for a in &s.dp_attempts {
-                            if prune_min_width.is_some() {
-                                if a.pruned {
-                                    n.pruned_attempts += 1;
-                                } else {
-                                    n.unpruned_attempts += 1;
-                                }
-                            }
-                        }
-                        if prune_min_width.is_some() && s.greedy == GreedyStatus::NotRun {
-                            n.greedy_skipped += 1;
-                        }
-                        if prune_min_width.is_none() {
-                            match greedy_on {
-                                GreedyInput::Original => original_cost = s.greedy_cost,
-                                GreedyInput::Converted => {
-                                    if let Some(u) = s.greedy_converted_cost {
-                                        n.converted_found += 1;
-                                        let opt = expected.unwrap();
-                                        n.converted_above_optimum += usize::from(u > opt);
-                                        n.converted_below_original +=
-                                            usize::from(original_cost.is_some_and(|o| u < o));
-                                        n.converted_above_original +=
-                                            usize::from(original_cost.is_some_and(|o| u > o));
-                                    }
-                                }
-                            }
-                        }
-                        // A minimum width above every width is the unpruned DP exactly.
-                        if prune_min_width == Some(1000) {
-                            let unpruned = run(
-                                &eg,
-                                &SolveOptions {
-                                    prune: false,
-                                    ..options.clone()
-                                },
-                                &c,
-                            );
-                            assert_eq!(dp_without_time(&sol), dp_without_time(&unpruned), "{c}");
-                            let cand = |s: &Solution| -> Vec<(usize, u64)> {
-                                s.stats
-                                    .dp_attempts
-                                    .iter()
-                                    .map(|a| (a.width, a.candidates))
-                                    .collect()
-                            };
-                            assert_eq!(cand(&sol), cand(&unpruned), "{c}");
-                        }
+                        assert_eq!(dp_without_time(&sol), dp_without_time(&unpruned), "{c}");
+                        let cand = |s: &Solution| -> Vec<(usize, u64)> {
+                            s.stats
+                                .dp_attempts
+                                .iter()
+                                .map(|a| (a.width, a.candidates))
+                                .collect()
+                        };
+                        assert_eq!(cand(&sol), cand(&unpruned), "{c}");
                     }
                 }
             }
 
             // Forced fallbacks: a zero timeout (the DP stops before its first bag).
-            for greedy_on in INPUTS {
-                for prune_min_width in [None, Some(1000)] {
-                    let options = SolveOptions {
-                        decomposer: decomposer.clone(),
-                        allow_cycles,
-                        greedy_on,
-                        prune_min_width,
-                        timeout: Some(Duration::ZERO),
-                        ..SolveOptions::default()
-                    };
-                    let c = format!(
-                        "zero timeout, greedy on {greedy_on:?}, min width {prune_min_width:?}, \
+            for prune_min_width in [None, Some(1000)] {
+                let options = SolveOptions {
+                    decomposer: decomposer.clone(),
+                    allow_cycles,
+                    prune_min_width,
+                    timeout: Some(Duration::ZERO),
+                    ..SolveOptions::default()
+                };
+                let c = format!(
+                    "zero timeout, min width {prune_min_width:?}, \
                          cycles {allow_cycles}, {ctx}"
-                    );
-                    let sol = run(&eg, &options, &c);
-                    match sol.status {
-                        Status::Timeout => {
-                            let has = check_fallback(&eg, &sol, expected, allow_cycles, &c);
-                            // Greedy finds an acyclic extraction whenever one exists, and these
-                            // e-graphs are far too small for it to notice its deadline.
-                            if !allow_cycles {
-                                assert_eq!(has, expected.is_some(), "{c}");
-                            }
-                            n.timeout_fallbacks += usize::from(has);
+                );
+                let sol = run(&eg, &options, &c);
+                match sol.status {
+                    Status::Timeout => {
+                        let has = check_fallback(&eg, &sol, expected, allow_cycles, &c);
+                        // Greedy finds an acyclic extraction whenever one exists, and these
+                        // e-graphs are far too small for it to notice its deadline.
+                        if !allow_cycles {
+                            assert_eq!(has, expected.is_some(), "{c}");
                         }
-                        Status::Infeasible => assert_eq!(expected, None, "{c}"),
-                        s => panic!("status {s} with a zero timeout\n{c}"),
+                        n.timeout_fallbacks += usize::from(has);
                     }
+                    Status::Infeasible => assert_eq!(expected, None, "{c}"),
+                    s => panic!("status {s} with a zero timeout\n{c}"),
                 }
             }
 
@@ -350,28 +317,25 @@ fn sweep(seeds: std::ops::Range<u64>, max_classes: usize) -> Counts {
             if seed % 3 == 0 {
                 let big = padded(&eg);
                 let expected = expected.map(|o| o + 1.0);
-                for greedy_on in INPUTS {
-                    for prune_min_width in [None, Some(1000)] {
-                        let options = SolveOptions {
-                            simplify: SimplifyOptions::none(),
-                            decomposer: DecomposerChoice::Custom(Arc::new(SingleBag)),
-                            allow_cycles,
-                            greedy_on,
-                            prune_min_width,
-                            ..SolveOptions::default()
-                        };
-                        let c = format!(
-                            "width cap, greedy on {greedy_on:?}, min width {prune_min_width:?}, \
+                for prune_min_width in [None, Some(1000)] {
+                    let options = SolveOptions {
+                        simplify: SimplifyOptions::none(),
+                        decomposer: DecomposerChoice::Custom(Arc::new(SingleBag)),
+                        allow_cycles,
+                        prune_min_width,
+                        ..SolveOptions::default()
+                    };
+                    let c = format!(
+                        "width cap, min width {prune_min_width:?}, \
                              cycles {allow_cycles}, {ctx}"
-                        );
-                        let sol = run(&big, &options, &c);
-                        assert_eq!(sol.status, Status::WidthTooLarge, "{c}");
-                        let has = check_fallback(&big, &sol, expected, allow_cycles, &c);
-                        if !allow_cycles {
-                            assert_eq!(has, expected.is_some(), "{c}");
-                        }
-                        n.width_fallbacks += usize::from(has);
+                    );
+                    let sol = run(&big, &options, &c);
+                    assert_eq!(sol.status, Status::WidthTooLarge, "{c}");
+                    let has = check_fallback(&big, &sol, expected, allow_cycles, &c);
+                    if !allow_cycles {
+                        assert_eq!(has, expected.is_some(), "{c}");
                     }
+                    n.width_fallbacks += usize::from(has);
                 }
             }
         }
@@ -431,67 +395,51 @@ fn random_egraphs_large_sweep() {
     report("large", &sweep(200_000..210_000, 7));
 }
 
-fn fixture_paths() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .collect();
-    paths.sort();
-    paths
-}
-
 #[test]
-fn fixtures_agree_with_the_old_defaults() {
-    for path in fixture_paths() {
-        let eg = EGraph::from_path(&path).unwrap();
-        let ctx = path.display().to_string();
+fn small_egraphs_agree_with_the_unpruned_dp() {
+    for (ctx, eg) in small_egraphs() {
         for allow_cycles in [false, true] {
             let reference = solve(
                 &eg,
                 &SolveOptions {
                     allow_cycles,
-                    ..old_defaults()
+                    prune: false,
+                    ..SolveOptions::default()
                 },
             )
             .unwrap();
             assert_eq!(reference.status, Status::Optimal, "{ctx}");
             let opt = reference.dag_cost.unwrap();
-            for greedy_on in INPUTS {
-                for prune_min_width in [None, Some(0), Some(2), Some(10), Some(1000)] {
-                    let options = SolveOptions {
-                        allow_cycles,
-                        greedy_on,
-                        prune_min_width,
-                        ..SolveOptions::default()
-                    };
-                    let c = format!("{ctx}, {greedy_on:?}, {prune_min_width:?}, {allow_cycles}");
-                    let sol = run(&eg, &options, &c);
-                    assert_eq!(sol.status, Status::Optimal, "{c}");
-                    let ex = sol.extraction.as_ref().unwrap();
-                    check(&eg, ex, allow_cycles, &c);
-                    // Fractional costs: equal up to rounding.
-                    let d = sol.dag_cost.unwrap();
-                    assert!((d - opt).abs() <= 1e-9 * opt.max(1.0), "{d} vs {opt}: {c}");
-                    let u = sol.stats.greedy_converted_cost.or(sol.stats.greedy_cost);
-                    if let Some(u) = u {
-                        assert!(d <= pruning_bound(u), "{c}");
-                    }
-                    // A zero timeout: the fallback.
-                    let sol = run(
-                        &eg,
-                        &SolveOptions {
-                            timeout: Some(Duration::ZERO),
-                            ..options.clone()
-                        },
-                        &c,
-                    );
-                    assert_eq!(sol.status, Status::Timeout, "{c}");
-                    check_fallback(&eg, &sol, Some(opt - 1e-9 * opt.max(1.0)), allow_cycles, &c);
-                    if !allow_cycles {
-                        assert!(sol.greedy.is_some(), "{c}");
-                    }
+            for prune_min_width in [None, Some(0), Some(2), Some(10), Some(1000)] {
+                let options = SolveOptions {
+                    allow_cycles,
+                    prune_min_width,
+                    ..SolveOptions::default()
+                };
+                let c = format!("{ctx}, {prune_min_width:?}, {allow_cycles}");
+                let sol = run(&eg, &options, &c);
+                assert_eq!(sol.status, Status::Optimal, "{c}");
+                let ex = sol.extraction.as_ref().unwrap();
+                check(&eg, ex, allow_cycles, &c);
+                // Fractional costs: equal up to rounding.
+                let d = sol.dag_cost.unwrap();
+                assert!((d - opt).abs() <= 1e-9 * opt.max(1.0), "{d} vs {opt}: {c}");
+                if let Some(u) = sol.stats.greedy_cost {
+                    assert!(d <= pruning_bound(u), "{c}");
+                }
+                // A zero timeout: the fallback.
+                let sol = run(
+                    &eg,
+                    &SolveOptions {
+                        timeout: Some(Duration::ZERO),
+                        ..options.clone()
+                    },
+                    &c,
+                );
+                assert_eq!(sol.status, Status::Timeout, "{c}");
+                check_fallback(&eg, &sol, Some(opt - 1e-9 * opt.max(1.0)), allow_cycles, &c);
+                if !allow_cycles {
+                    assert!(sol.greedy.is_some(), "{c}");
                 }
             }
         }
@@ -501,18 +449,11 @@ fn fixtures_agree_with_the_old_defaults() {
 #[test]
 fn defaults_and_statistics() {
     let options = SolveOptions::default();
-    assert_eq!(options.greedy_on, GreedyInput::Converted);
     assert_eq!(options.prune_min_width, Some(10));
-    let eg = EGraph::from_path(&fixture_paths()[0]).unwrap();
-    // The new fields are always written.
+    let eg = load_gym("egg/diff_power_simple");
+    // These fields are always written.
     let keys = |v: &Value| {
-        for key in [
-            "greedy_input",
-            "greedy_cost",
-            "greedy_converted_cost",
-            "greedy_converted",
-            "prune_min_width",
-        ] {
+        for key in ["greedy_cost", "greedy_converted", "prune_min_width"] {
             assert!(v.get(key).is_some(), "{key} not in {v}");
         }
         for key in ["greedy_convert", "greedy_map_back"] {
@@ -522,12 +463,11 @@ fn defaults_and_statistics() {
             assert!(a["pruned"].is_boolean(), "{a}");
         }
     };
-    // By default, the fixture's narrow decomposition runs unpruned and greedy does not run.
+    // By default, the narrow decomposition runs unpruned and greedy does not run.
     let sol = solve(&eg, &options).unwrap();
     assert_eq!(sol.status, Status::Optimal);
     let v = serde_json::to_value(&sol.stats).unwrap();
     keys(&v);
-    assert_eq!(v["greedy_input"], "converted");
     assert_eq!(v["prune_min_width"], 10);
     assert_eq!(v["greedy"], "not-run");
     assert!(
@@ -548,12 +488,9 @@ fn defaults_and_statistics() {
     let v = serde_json::to_value(&sol.stats).unwrap();
     keys(&v);
     assert!(v["greedy_converted"]["classes"].is_number(), "{v}");
-    assert!(
-        v["greedy_converted_cost"].is_number() && v["greedy_cost"].is_number(),
-        "{v}"
-    );
+    assert!(v["greedy_cost"].is_number(), "{v}");
     assert!(sol.greedy.is_some());
-    // Greedy on the converted e-graph, every attempt pruned.
+    // Every attempt pruned.
     let sol = solve(
         &eg,
         &SolveOptions {
@@ -565,26 +502,13 @@ fn defaults_and_statistics() {
     let v = serde_json::to_value(&sol.stats).unwrap();
     keys(&v);
     assert!(v["prune_min_width"].is_null());
-    assert!(
-        v["greedy_converted_cost"].is_number() && v["greedy_cost"].is_null(),
-        "{v}"
-    );
-    assert!(v["times"]["greedy_convert"].as_f64().unwrap() > 0.0, "{v}");
-    assert_eq!(v["dp_attempts"][0]["pruned"], true);
-    // The old defaults: greedy on the input e-graph first, every attempt pruned.
-    let sol = solve(&eg, &old_defaults()).unwrap();
-    let v = serde_json::to_value(&sol.stats).unwrap();
-    keys(&v);
-    assert_eq!(v["greedy_input"], "original");
     assert_eq!(v["greedy"], "found");
-    assert!(v["greedy_converted"].is_null() && v["greedy_converted_cost"].is_null());
     assert!(
         v["greedy_cost"].is_number() && v["pruning_bound"].is_number(),
         "{v}"
     );
-    assert_eq!(v["times"]["greedy_convert"], 0.0);
+    assert!(v["times"]["greedy_convert"].as_f64().unwrap() > 0.0, "{v}");
     assert_eq!(v["dp_attempts"][0]["pruned"], true);
-    assert!(sol.greedy.is_some());
 }
 
 #[test]
@@ -597,7 +521,6 @@ fn infeasible_simplification_runs_no_greedy() {
     .unwrap();
     for prune_min_width in [None, Some(0), Some(1000)] {
         let options = SolveOptions {
-            greedy_on: GreedyInput::Converted,
             prune_min_width,
             ..SolveOptions::default()
         };
@@ -635,19 +558,13 @@ fn read_json(path: &Path) -> Value {
 
 #[test]
 fn command_line_options() {
-    let input = fixture_paths()
-        .into_iter()
-        .find(|p| p.ends_with("fuzz_12.json"))
-        .unwrap();
+    let input = gym_path("egg/diff_power_simple");
     let input = input.to_str().unwrap();
-    let stats = scratch("fuzz_12.stats.json");
-    let out = scratch("fuzz_12.out.json");
+    let stats = scratch("cli.stats.json");
+    let out = scratch("cli.out.json");
     let stats_arg = stats.to_str().unwrap();
     // The defaults, and the same given explicitly.
-    for args in [
-        vec![],
-        vec!["--greedy-on", "converted", "--prune-min-width", "10"],
-    ] {
+    for args in [vec![], vec!["--prune-min-width", "10"]] {
         let o = binary()
             .arg(input)
             .args(&args)
@@ -656,26 +573,18 @@ fn command_line_options() {
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let s = read_json(&stats);
-        assert_eq!(s["greedy_input"], "converted", "{args:?}");
         assert_eq!(s["prune_min_width"], 10, "{args:?}");
         assert_eq!(s["greedy"], "not-run", "{args:?}");
         assert_eq!(s["dp_attempts"][0]["pruned"], false, "{args:?}");
     }
-    // The old behaviour.
+    // Every attempt pruned.
     let o = binary()
-        .args([
-            input,
-            "--greedy-on",
-            "original",
-            "--prune-min-width",
-            "none",
-        ])
+        .args([input, "--prune-min-width", "none"])
         .args(["--stats", stats_arg, "-q"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let s = read_json(&stats);
-    assert_eq!(s["greedy_input"], "original");
     assert!(s["prune_min_width"].is_null());
     assert_eq!(s["greedy"], "found");
     assert_eq!(s["dp_attempts"][0]["pruned"], true);
@@ -705,11 +614,10 @@ fn command_line_options() {
     let r = read_json(&out);
     assert_eq!(r["fallback"], true);
     let s = read_json(&stats);
-    assert_eq!(r["dag"], s["greedy_cost"]);
+    assert!(r["dag"].as_f64() <= s["greedy_cost"].as_f64());
     assert!(s["times"]["greedy_map_back"].as_f64().unwrap() > 0.0);
     // Invalid values and combinations.
     for args in [
-        vec!["--greedy-on", "both"],
         vec!["--prune-min-width", "3", "--no-prune"],
         vec!["--prune-min-width", "none", "--no-prune"],
         vec!["--prune-min-width", "-1"],

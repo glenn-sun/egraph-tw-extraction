@@ -11,3 +11,4 @@ __pycache__/
 *.out.json
 cosmo*.csv
 /bench/
+/extraction-gym

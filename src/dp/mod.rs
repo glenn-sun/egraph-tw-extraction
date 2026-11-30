@@ -9,14 +9,12 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use self::arena::{Arena, ArenaFull, Record};
-use self::state::{
-    INLINE_ROWS, Rows, Slots, State, bits, close_transitively, insert_in_order, rank,
-};
+use self::state::{INLINE_ROWS, Rows, State, bits, close_transitively, rank};
 use crate::circuit::{Circuit, Gate, VertexId};
 use crate::error::{Error, Result};
 use crate::memory::live_bytes;
 use crate::nice::{BagKind, Colouring, MAX_BAG_SIZE, MAX_WIDTH, NiceTreeDecomposition};
-use crate::scc::Sccs;
+use crate::scc::{SccId, Sccs};
 
 /// Relative tolerance of [`pruning_bound`].
 pub const PRUNING_RELATIVE_TOLERANCE: f64 = 1e-6;
@@ -37,26 +35,11 @@ pub const DEFAULT_MEMORY_LIMIT: usize = if usize::BITS >= 64 {
     usize::MAX
 };
 
-/// How the DP's summary ensures acyclicity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Reachability {
-    /// Only between vertices of the same nontrivial SCC, along edges inside it (the default).
-    #[default]
-    Scc,
-    /// Between all true bag vertices, along all edges (the summary of the 2024 preprint).
-    All,
-    /// A linear order of the true bag vertices of each nontrivial SCC.
-    Order,
-}
-
 /// Options of [`solve`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DpOptions {
     /// Allow cycles: drop the acyclicity requirement.
     pub allow_cycles: bool,
-    /// Which reachability (or order) the summary tracks (irrelevant with `allow_cycles`).
-    pub reachability: Reachability,
     /// The pruning bound: candidates whose represented evaluation costs more than this are dropped.
     pub bound: Option<f64>,
     /// Stop with [`Limit::Deadline`] once this instant has passed.
@@ -68,11 +51,10 @@ pub struct DpOptions {
 }
 
 impl Default for DpOptions {
-    /// Acyclic, SCC reachability, no pruning or limits except [`DEFAULT_MEMORY_LIMIT`].
+    /// Acyclic, no pruning or limits except [`DEFAULT_MEMORY_LIMIT`].
     fn default() -> Self {
         Self {
             allow_cycles: false,
-            reachability: Reachability::Scc,
             bound: None,
             deadline: None,
             max_candidates: None,
@@ -161,43 +143,6 @@ pub fn solve(
     colouring: &Colouring,
     options: &DpOptions,
 ) -> Result<DpResult> {
-    Ok(solve_impl(circuit, sccs, nice, colouring, options, false)?.0)
-}
-
-/// One entry of a completed table, as recorded by [`solve_recording_tables`].
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq)]
-pub struct TableEntry {
-    /// The true bag vertices, as a mask over colours.
-    pub eval: u64,
-    /// The true bag OR gates with a true processed input.
-    pub known: u64,
-    /// One row per true cyclic bag vertex, in colour order.
-    pub rows: Vec<u64>,
-    /// The cost of the true forgotten variables.
-    pub cost: f64,
-}
-
-/// [`solve`], also returning the entries of every table.
-#[doc(hidden)]
-pub fn solve_recording_tables(
-    circuit: &Circuit,
-    sccs: &Sccs,
-    nice: &NiceTreeDecomposition,
-    colouring: &Colouring,
-    options: &DpOptions,
-) -> Result<(DpResult, Vec<Vec<TableEntry>>)> {
-    solve_impl(circuit, sccs, nice, colouring, options, true)
-}
-
-fn solve_impl(
-    circuit: &Circuit,
-    sccs: &Sccs,
-    nice: &NiceTreeDecomposition,
-    colouring: &Colouring,
-    options: &DpOptions,
-    record: bool,
-) -> Result<(DpResult, Vec<Vec<TableEntry>>)> {
     let start = Instant::now();
     let n = circuit.num_vertices();
     if circuit.id_bound() != n {
@@ -225,9 +170,6 @@ fn solve_impl(
     }
 
     let mut dp = Dp::new(circuit, sccs, nice, colouring, options);
-    if record {
-        dp.recorded = Some(Vec::new());
-    }
     let outcome = match dp.run() {
         Ok(()) => dp.result()?,
         Err(Stop::Limit(limit)) => DpOutcome::Incomplete(limit),
@@ -236,7 +178,7 @@ fn solve_impl(
     stats.peak_arena_records = dp.arena.peak();
     stats.arena_compactions = dp.arena.compactions();
     stats.time = start.elapsed();
-    Ok((DpResult { outcome, stats }, dp.recorded.unwrap_or_default()))
+    Ok(DpResult { outcome, stats })
 }
 
 /// Static data of a circuit vertex, gathered once.
@@ -246,10 +188,8 @@ struct VertexInfo {
     cost: f64,
     /// Bit position in bag masks.
     colour: u32,
-    /// Its SCC (0 for every vertex with [`Reachability::All`]).
-    scc: u32,
-    /// In an SCC of at least two vertices (every vertex with [`Reachability::All`]): its
-    /// reachability is tracked.
+    scc: SccId,
+    /// In an SCC of at least two vertices: its reachability is tracked.
     cyclic: bool,
     self_loop: bool,
 }
@@ -387,8 +327,6 @@ struct Dp<'a> {
     nice: &'a NiceTreeDecomposition,
     info: Vec<VertexInfo>,
     allow_cycles: bool,
-    /// [`Reachability::Order`] without `allow_cycles`: the rows are linear orders.
-    order: bool,
     bound: f64,
     deadline: Option<Instant>,
     memory_limit: usize,
@@ -406,10 +344,6 @@ struct Dp<'a> {
     /// Cost of each colour's variable in the current bag (0 for gates).
     colour_cost: [f64; 64],
     stats: DpStats,
-    /// Every completed table, if recording (see [`solve_recording_tables`]).
-    recorded: Option<Vec<Vec<TableEntry>>>,
-    /// A buffer of the order-mode join.
-    join_scratch: Vec<u32>,
 }
 
 impl<'a> Dp<'a> {
@@ -420,7 +354,6 @@ impl<'a> Dp<'a> {
         colouring: &Colouring,
         options: &DpOptions,
     ) -> Self {
-        let all = options.reachability == Reachability::All;
         let info = circuit
             .vertices()
             .map(|v| {
@@ -429,9 +362,8 @@ impl<'a> Dp<'a> {
                     gate: circuit.gate(v),
                     cost: circuit.cost(v),
                     colour: colouring.colour(v.0),
-                    // With `Reachability::All`, the whole circuit acts as one nontrivial SCC.
-                    scc: if all { 0 } else { scc.0 },
-                    cyclic: all || sccs.is_nontrivial(scc),
+                    scc,
+                    cyclic: sccs.is_nontrivial(scc),
                     self_loop: circuit.has_self_loop(v),
                 }
             })
@@ -441,7 +373,6 @@ impl<'a> Dp<'a> {
             nice,
             info,
             allow_cycles: options.allow_cycles,
-            order: !options.allow_cycles && options.reachability == Reachability::Order,
             bound: options.bound.unwrap_or(f64::INFINITY),
             deadline: options.deadline,
             memory_limit: options.memory_limit.unwrap_or(usize::MAX),
@@ -453,8 +384,6 @@ impl<'a> Dp<'a> {
             max_candidates: options.max_candidates.unwrap_or(u64::MAX),
             colour_cost: [0.0; 64],
             stats: DpStats::default(),
-            recorded: None,
-            join_scratch: Vec::new(),
         }
     }
 
@@ -552,19 +481,6 @@ impl<'a> Dp<'a> {
         self.stats.max_states = self.stats.max_states.max(entries.len());
         self.stats.total_states += entries.len() as u64;
         self.stats.bag_states.push(entries.len());
-        if let Some(recorded) = &mut self.recorded {
-            recorded.push(
-                entries
-                    .iter()
-                    .map(|e| TableEntry {
-                        eval: e.state.eval,
-                        known: e.state.known,
-                        rows: e.state.rows.to_vec(),
-                        cost: e.cost,
-                    })
-                    .collect(),
-            );
-        }
         self.live_entries += entries.len();
         self.stack.push(Table { entries, bytes });
         if self.arena.len() > COMPACT_MIN_RECORDS
@@ -672,8 +588,6 @@ impl<'a> Dp<'a> {
         let b = self.bit(u);
         let is_root = u == self.circuit.root().0;
         let prune_true = ui.gate == Gate::Variable && self.bound.is_finite();
-        // Order mode, u cyclic: one candidate per admissible slot.
-        let slotted = self.order && ui.cyclic;
         let mut builder = Builder::new();
         for Entry { state, cost, id } in child.entries {
             let a = state.eval;
@@ -685,30 +599,7 @@ impl<'a> Dp<'a> {
                 value: true,
             };
             let kept = !prune_true || cost + self.var_cost(a, m.variables) + ui.cost <= self.bound;
-            if slotted {
-                // (Variables have no inputs, so they are never cyclic and never pruned here.)
-                if kept && let Some(known) = self.insert_true_known(&state, &m, ui, b) {
-                    let owners = a & m.cyclic;
-                    let chain = a & m.same;
-                    let (p, q) = (m.inputs & chain, m.outputs & chain);
-                    if let Some(slots) = Slots::new(&state.rows, owners, chain, p, q) {
-                        for (k, before) in slots.befores().enumerate() {
-                            // The first slot was counted with the u := 1 option.
-                            if k > 0 {
-                                self.tick(&builder)?;
-                            }
-                            let rows =
-                                insert_in_order(&state.rows, owners, ui.colour, chain, before);
-                            let next = State {
-                                eval: a | b,
-                                known,
-                                rows,
-                            };
-                            builder.offer(next, cost, back);
-                        }
-                    }
-                }
-            } else if kept && let Some(next) = self.insert_true(&state, &m, ui, b) {
+            if kept && let Some(next) = self.insert_true(&state, &m, ui, b) {
                 builder.offer(next, cost, back);
             }
             // u := 0: rejected if a true AND output of u is in the bag; never for the root.
@@ -729,16 +620,9 @@ impl<'a> Dp<'a> {
         Ok(builder)
     }
 
-    /// Steps 1-3 of inserting `u` as true into `state`: the self-loop and AND checks, and the new
-    /// `known`; `None` if a check fails.
+    /// The summary after inserting `u` as true into `state`, or `None` if that is invalid.
     #[inline]
-    fn insert_true_known(
-        &self,
-        state: &State,
-        m: &BagMasks,
-        ui: VertexInfo,
-        b: u64,
-    ) -> Option<u64> {
+    fn insert_true(&self, state: &State, m: &BagMasks, ui: VertexInfo, b: u64) -> Option<State> {
         let a = state.eval;
         // 1. A self-loop on a true vertex is a cycle.
         if !self.allow_cycles && ui.self_loop {
@@ -754,15 +638,6 @@ impl<'a> Dp<'a> {
         if ui.gate == Gate::Or && (m.inputs & a != 0 || ui.self_loop) {
             known |= b;
         }
-        Some(known)
-    }
-
-    /// The summary after inserting `u` as true into `state`, or `None` if that is invalid
-    /// (the reach modes; in order mode only for a non-cyclic `u`).
-    #[inline]
-    fn insert_true(&self, state: &State, m: &BagMasks, ui: VertexInfo, b: u64) -> Option<State> {
-        let a = state.eval;
-        let known = self.insert_true_known(state, m, ui, b)?;
         // 4. Reachability inside u's SCC.
         let rows = if !self.allow_cycles && ui.cyclic {
             let owners = a & m.cyclic;
@@ -869,12 +744,6 @@ impl<'a> Dp<'a> {
             let r_end = ri + r[ri..].partition_point(|e| e.state.eval == la);
             let bag_cost = self.var_cost(la, m.variables);
             let owners = la & m.cyclic;
-            if self.order {
-                self.join_orders(&mut builder, &l[li..l_end], &r[ri..r_end], bag_cost, owners)?;
-                li = l_end;
-                ri = r_end;
-                continue;
-            }
             for le in &l[li..l_end] {
                 for re in &r[ri..r_end] {
                     self.tick(&builder)?;
@@ -916,60 +785,6 @@ impl<'a> Dp<'a> {
             ri = r_end;
         }
         Ok(builder)
-    }
-
-    /// The order-mode join of two groups of entries with equal `eval`: pairs only entries with
-    /// equal rows (equal linear orders), with `known` ORed, costs added and no closure. The right
-    /// group is sorted by `(rows, known)` and each left entry looks up its equal-rows range in it.
-    fn join_orders(
-        &mut self,
-        builder: &mut Builder,
-        l: &[Entry],
-        r: &[Entry],
-        bag_cost: f64,
-        owners: u64,
-    ) -> Result<(), Stop> {
-        // Indices into `r`, in a buffer reused across groups.
-        let mut sorted = std::mem::take(&mut self.join_scratch);
-        sorted.clear();
-        sorted.extend(0..r.len() as u32);
-        let key = |i: &u32| (&r[*i as usize].state.rows, r[*i as usize].state.known);
-        sorted.sort_unstable_by(|x, y| key(x).cmp(&key(y)));
-        for le in l {
-            let start = sorted.partition_point(|&i| r[i as usize].state.rows < le.state.rows);
-            for re in sorted[start..]
-                .iter()
-                .map(|&i| &r[i as usize])
-                .take_while(|re| re.state.rows == le.state.rows)
-            {
-                if let Err(stop) = self.tick(builder) {
-                    self.join_scratch = sorted;
-                    return Err(stop);
-                }
-                let cost = le.cost + re.cost;
-                if cost + bag_cost > self.bound {
-                    continue;
-                }
-                let state = State {
-                    eval: le.state.eval,
-                    known: le.state.known | re.state.known,
-                    rows: le.state.rows.clone(),
-                };
-                builder.offer(
-                    state,
-                    cost,
-                    Back::Join {
-                        left: le.id,
-                        right: re.id,
-                    },
-                );
-            }
-        }
-        self.join_scratch = sorted;
-        if cfg!(debug_assertions) {
-            debug_check_unmatched_orders(l, r, owners);
-        }
-        Ok(())
     }
 
     /// Reads the root table and reconstructs the optimal evaluation.
@@ -1014,37 +829,6 @@ impl<'a> Dp<'a> {
                 .map(VertexId)
                 .collect(),
         })
-    }
-}
-
-/// Pairs of entries of one `eval` group compared by the debug check of the order-mode join.
-const DEBUG_CHECK_MAX_PAIRS: usize = 1 << 16;
-
-/// A debug check of the order-mode join: every pair of entries of one `eval` group with different
-/// rows would have been rejected by the reach join's closure, since two different linear orders of
-/// one set reverse some pair. So the order join, which never generates such pairs, loses nothing
-/// that the reach join would have kept. Skipped for groups with more than [`DEBUG_CHECK_MAX_PAIRS`]
-/// pairs.
-fn debug_check_unmatched_orders(l: &[Entry], r: &[Entry], owners: u64) {
-    if l.len().saturating_mul(r.len()) > DEBUG_CHECK_MAX_PAIRS {
-        return;
-    }
-    for le in l {
-        for re in r.iter().filter(|re| re.state.rows != le.state.rows) {
-            let mut rows: Rows = le
-                .state
-                .rows
-                .iter()
-                .zip(&re.state.rows)
-                .map(|(x, y)| x | y)
-                .collect();
-            assert!(
-                !close_transitively(&mut rows, owners),
-                "two different orders combine without a cycle: {:?} and {:?}",
-                le.state,
-                re.state
-            );
-        }
     }
 }
 

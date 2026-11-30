@@ -15,6 +15,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: egraphs-good/extraction-gym
+          ref: 903ba0f818b50608fe20ae9e0f03c35cb27bc50a
+          path: extraction-gym
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -31,11 +36,16 @@ jobs:
         run: cargo test
 
   msrv:
-    # Keep in sync with `rust-version` in Cargo.toml (1.88: let-chains, and goatd 0.3 requires it).
+    # Keep in sync with `rust-version` in Cargo.toml.
     name: build, test (Rust 1.88)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: egraphs-good/extraction-gym
+          ref: 903ba0f818b50608fe20ae9e0f03c35cb27bc50a
+          path: extraction-gym
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.88"
